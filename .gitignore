@@ -1,0 +1,13 @@
+# Local secrets & databases (NEVER commit)
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.local.*
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
