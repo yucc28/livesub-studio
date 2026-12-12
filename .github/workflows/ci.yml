@@ -31,10 +31,17 @@ jobs:
         run: |
           node --check data/default-glossary.js
           node --check js/db.js
+          node --check js/vad-processor.js
           node --check js/gemini-client.js
           node --check js/audio-live.js
           node --check js/vod-transcribe.js
           node --check js/app.js
+          node --check worker/src/index.js
+          node --check tests/dev-server.mjs
+          node --check tests/verify-all.mjs
+
+      - name: Run automated VAD and Worker tests
+        run: node --test tests/verify-all.mjs
 
       - name: Validate L2 structure, zero external CDN, and secret/PII guardrails
         run: |
@@ -49,10 +56,14 @@ jobs:
               "css/style.css",
               "data/default-glossary.js",
               "js/db.js",
+              "js/vad-processor.js",
               "js/gemini-client.js",
               "js/audio-live.js",
               "js/vod-transcribe.js",
               "js/app.js",
+              "worker/src/index.js",
+              "wrangler.toml",
+              ".assetsignore",
               ".github/workflows/ci.yml",
           ]
           missing = [f for f in required_files if not pathlib.Path(f).is_file()]
@@ -83,7 +94,7 @@ jobs:
 
           url_re = re.compile(r"https?://[^\s'\"`<>)]+")
           allowed_urls = (
-              "https://generativelanguage.googleapis.com/v1beta/models/",
+              "https://generativelanguage.googleapis.com/",
               "http://www.w3.org/2000/svg",
           )
           cdn_hits = []

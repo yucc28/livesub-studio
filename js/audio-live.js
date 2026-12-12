@@ -1,20 +1,28 @@
 /* ==========================================================================
-   LiveSub Studio v3.0 - Live Audio Capture, Wake Lock, VAD & Circuit Breaker
+   LiveSub Studio v4.0 - Sub-2s Streaming Audio Capture, AudioWorklet & VAD
    ========================================================================== */
 let mediaStream = null;
 let audioCtx = null;
-let analyser = null;
-let rafId = null;
-let chunkTimer = null;
-let chunkStopTimeout = null;
-let mediaRecorder = null;
+let workletNode = null;
+let fallbackProcessorNode = null;
+let fallbackMuteGain = null;
+let liveSession = null;
 let wakeLockSentinel = null;
-let peakEnergyInChunk = 0;
 let consecutiveSilenceMs = 0;
+let silenceBucketMs = 0;
+let simTimers = [];
 let simTimer = null;
 let simIndex = 0;
-let backoffMs = 0;
 let wakeLockListenerBound = false;
+
+let speculativeAbortController = null;
+let finalTranslateAbortController = null;
+let lastSpeculativeSentAt = 0;
+let lastSpeculativeText = '';
+let currentDraftOriginal = '';
+let currentDraftTranslated = '';
+let currentDraftTurnStart = 0;
+let currentDraftLatencyMs = null;
 
 function initAudioLifecycleListeners() {
   if (wakeLockListenerBound) return;
@@ -87,18 +95,34 @@ async function applyLiveSpeakerConstraints() {
   } catch (e) {}
 }
 
+function getEffectiveRequestCap() {
+  if (state.sessionRequestCap != null && state.sessionRequestCap > 0) {
+    return state.sessionRequestCap;
+  }
+  const prefCap = Number(state.prefs.requestLimit) || 0;
+  return prefCap > 0 ? prefCap : Infinity;
+}
+
+function hasAnyTranslationEngine() {
+  const hasCloud = state.cloudStatus === 'ready';
+  const hasPersonalKey = typeof getStoredApiKey === 'function' && getStoredApiKey().length > 10;
+  return hasCloud || hasPersonalKey;
+}
+
 async function startCapture() {
   stopSimulation();
   state.breakerTripped = false;
   state.sessionRequestCap = null;
   dismissBreakerBanner();
   consecutiveSilenceMs = 0;
-  backoffMs = 0;
+  silenceBucketMs = 0;
+  resetStreamingDraftState();
 
   try {
+    // 1. 先取得螢幕分頁或麥克風權限，再向後端簽發短期 Token，避免權限詢問過久導致 Token 過期
     if (state.source === 'tab') {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-        throw new Error('此瀏覽器不支援分頁音訊擷取，請使用電腦版 Chrome / Edge');
+        throw new Error('此瀏覽器不支援分頁音訊擷取，請使用電腦版 Chrome 或 Edge');
       }
       mediaStream = await navigator.mediaDevices.getDisplayMedia({
         video: true,
@@ -116,7 +140,8 @@ async function startCapture() {
         throw new Error('未取得音訊軌，請於分享視窗勾選「分享分頁音訊」');
       }
 
-      document.getElementById('hw-video-status').textContent = '已釋放 (純音訊)';
+      const hwVideo = document.getElementById('hw-video-status');
+      if (hwVideo) hwVideo.textContent = '已釋放 (純音訊)';
       showToast('已自動釋放視訊軌，僅保留純音訊串流');
     } else {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -132,11 +157,11 @@ async function startCapture() {
     }
 
     await requestWakeLock();
-    setupAudioMeter(mediaStream);
+    await setupStreamingAudioPipeline(mediaStream);
 
     state.isCapturing = true;
     updateCtaUI(true);
-    setStatusPill('live', '翻譯中');
+    setStatusPill('live', '連線串流中');
 
     const firstAudioTrack = mediaStream.getAudioTracks()[0];
     if (firstAudioTrack) {
@@ -146,12 +171,33 @@ async function startCapture() {
       };
     }
 
-    const apiKey = getStoredApiKey();
-    if (apiKey.length > 10) {
-      startGeminiChunkLoop(mediaStream, apiKey);
-    } else {
-      showToast('已接通音訊與 VAD 偵測；填入 Gemini API Key 即可啟動真實翻譯', 'amber');
+    if (typeof refreshCloudBackendStatus === 'function' && state.cloudStatus !== 'ready') {
+      await refreshCloudBackendStatus();
     }
+
+    if (!hasAnyTranslationEngine()) {
+      setStatusPill('silent', '人聲偵測待命');
+      showToast('目前尚未連接雲端後端；您可先體驗人聲 VAD 與模擬直播，或於設定連接 Worker', 'amber');
+      return;
+    }
+
+    liveSession = new GeminiLiveSession({
+      lang: state.lang,
+      glossary: state.glossary,
+      onStatus: (mode) => {
+        const label = mode === 'byok' ? '串流翻譯中 (自備金鑰)' : '串流翻譯中';
+        setStatusPill('live', label);
+      },
+      onInterim: (text, turnStartAt) => handleLiveInterimTranscript(text, turnStartAt),
+      onFinal: (text, turnStartAt) => handleLiveFinalTranscript(text, turnStartAt),
+      onError: (err) => {
+        console.warn('串流連線警告:', err);
+        showToast(err.message || '串流連線不穩定，正在重試', 'amber');
+      }
+    });
+
+    await liveSession.connect();
+    setStatusPill('live', '串流翻譯中');
   } catch (err) {
     showToast(err.message || '無法啟動收音', 'amber');
     stopCapture();
@@ -160,13 +206,30 @@ async function startCapture() {
 
 function stopCapture() {
   state.isCapturing = false;
-  if (chunkTimer) { clearInterval(chunkTimer); chunkTimer = null; }
-  if (chunkStopTimeout) { clearTimeout(chunkStopTimeout); chunkStopTimeout = null; }
-  if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
-  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-    try { mediaRecorder.stop(); } catch (e) {}
+  if (speculativeAbortController) {
+    try { speculativeAbortController.abort(); } catch (e) {}
+    speculativeAbortController = null;
   }
-  mediaRecorder = null;
+  if (finalTranslateAbortController) {
+    try { finalTranslateAbortController.abort(); } catch (e) {}
+    finalTranslateAbortController = null;
+  }
+  if (liveSession) {
+    liveSession.close();
+    liveSession = null;
+  }
+  if (workletNode) {
+    try { workletNode.port.onmessage = null; workletNode.disconnect(); } catch (e) {}
+    workletNode = null;
+  }
+  if (fallbackProcessorNode) {
+    try { fallbackProcessorNode.onaudioprocess = null; fallbackProcessorNode.disconnect(); } catch (e) {}
+    fallbackProcessorNode = null;
+  }
+  if (fallbackMuteGain) {
+    try { fallbackMuteGain.disconnect(); } catch (e) {}
+    fallbackMuteGain = null;
+  }
   if (mediaStream) {
     mediaStream.getTracks().forEach(t => t.stop());
     mediaStream = null;
@@ -176,6 +239,8 @@ function stopCapture() {
     audioCtx = null;
   }
   releaseWakeLock();
+  resetStreamingDraftState();
+  if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
   updateCtaUI(false);
   updateMeterUI(0);
   if (!state.breakerTripped && !state.isSimulating) {
@@ -185,122 +250,292 @@ function stopCapture() {
 
 function updateCtaUI(running) {
   const btn = document.getElementById('main-cta-btn');
-  btn.classList.toggle('running', running);
-  document.getElementById('main-cta-label').textContent = running ? '停止' : '開始翻譯';
+  if (btn) btn.classList.toggle('running', running);
+  const lbl = document.getElementById('main-cta-label');
+  if (lbl) lbl.textContent = running ? '停止' : '開始翻譯';
 }
 
-function setupAudioMeter(stream) {
-  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+function resetStreamingDraftState() {
+  lastSpeculativeSentAt = 0;
+  lastSpeculativeText = '';
+  currentDraftOriginal = '';
+  currentDraftTranslated = '';
+  currentDraftTurnStart = 0;
+  currentDraftLatencyMs = null;
+}
+
+async function setupStreamingAudioPipeline(stream) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  audioCtx = new AudioCtx({ sampleRate: 16000 });
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume().catch(() => {});
+  }
   const src = audioCtx.createMediaStreamSource(stream);
-  analyser = audioCtx.createAnalyser();
-  analyser.fftSize = 256;
-  src.connect(analyser);
 
-  const buf = new Uint8Array(analyser.fftSize);
-  const tick = () => {
-    if (!state.isCapturing || !analyser) return;
-    analyser.getByteTimeDomainData(buf);
-    let sumSq = 0;
-    for (let i = 0; i < buf.length; i++) {
-      const norm = (buf[i] - 128) / 128;
-      sumSq += norm * norm;
-    }
-    const rms = Math.sqrt(sumSq / buf.length);
-    const pct = Math.min(100, Math.round(rms * 260));
-    if (pct > peakEnergyInChunk) peakEnergyInChunk = pct;
-    updateMeterUI(pct);
-    rafId = requestAnimationFrame(tick);
-  };
-  tick();
-}
-
-function updateMeterUI(pct) {
-  document.getElementById('top-meter-fill').style.width = pct + '%';
-  document.getElementById('settings-vad-fill').style.width = pct + '%';
-}
-
-function updateVadThreshold(val, shouldSave = true) {
-  state.prefs.vadThreshold = parseInt(val, 10) || 18;
-  document.getElementById('vad-val-label').textContent = state.prefs.vadThreshold + '%';
-  document.getElementById('settings-vad-mark').style.left = state.prefs.vadThreshold + '%';
-  if (shouldSave) savePrefs();
-}
-
-function getEffectiveRequestCap() {
-  return state.sessionRequestCap != null ? state.sessionRequestCap : state.prefs.requestLimit;
-}
-
-function startGeminiChunkLoop(stream, apiKey) {
-  const CHUNK_MS = 5000;
-  const audioOnly = new MediaStream(stream.getAudioTracks());
-  const mimeInfo = pickSupportedAudioMimeType();
-
-  const runChunk = () => {
-    if (!state.isCapturing || state.breakerTripped) return;
-    if (backoffMs > 0) {
-      backoffMs = Math.max(0, backoffMs - CHUNK_MS);
-      return;
-    }
-
-    const cap = getEffectiveRequestCap();
-    if (state.currentSession && state.currentSession.requestCount >= cap) {
-      triggerCircuitBreaker(`已達單場請求上限 (${cap} 次)`);
-      return;
-    }
-
-    peakEnergyInChunk = 0;
-    const chunks = [];
+  const canUseWorklet = Boolean(audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined');
+  if (canUseWorklet) {
     try {
-      mediaRecorder = mimeInfo.recorderMimeType
-        ? new MediaRecorder(audioOnly, { mimeType: mimeInfo.recorderMimeType })
-        : new MediaRecorder(audioOnly);
+      const ver = encodeURIComponent(window.ASSET_VERSION || '1');
+      await audioCtx.audioWorklet.addModule(`js/vad-processor.js?v=${ver}`);
+      workletNode = new AudioWorkletNode(audioCtx, 'livesub-vad-processor', {
+        processorOptions: {
+          thresholdPct: state.prefs.vadThreshold
+        }
+      });
+      workletNode.port.onmessage = (event) => {
+        if (event.data && event.data.type === 'frame') {
+          handleProcessedAudioFrame(event.data);
+        }
+      };
+      src.connect(workletNode);
+      return;
     } catch (e) {
-      mediaRecorder = new MediaRecorder(audioOnly);
+      console.warn('AudioWorklet 載入失敗，改用相容處理器:', e);
     }
+  }
 
-    const activeRecorder = mediaRecorder;
-    activeRecorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) chunks.push(e.data);
-    };
-
-    activeRecorder.onstop = async () => {
-      if (!state.isCapturing || state.breakerTripped || chunks.length === 0) return;
-
-      if (peakEnergyInChunk < state.prefs.vadThreshold) {
-        consecutiveSilenceMs += CHUNK_MS;
-        if (state.currentSession) {
-          state.currentSession.savedCount = (state.currentSession.savedCount || 0) + 1;
-          await persistSessionMeta();
-          updateStatsUI();
-        }
-        setStatusPill('silent', '靜默省錢');
-
-        if (consecutiveSilenceMs >= state.prefs.silenceLimitMin * 60 * 1000) {
-          triggerCircuitBreaker(`連續靜默達 ${state.prefs.silenceLimitMin} 分鐘`);
-        }
-        return;
-      }
-
-      consecutiveSilenceMs = 0;
-      setStatusPill('live', '翻譯中');
-      const actualMime = (activeRecorder.mimeType || mimeInfo.inlineMimeType || 'audio/webm').split(';')[0];
-      const blob = new Blob(chunks, { type: actualMime });
-      await sendLiveBlobToGemini(blob, actualMime, apiKey);
-    };
-
-    activeRecorder.start();
-    chunkStopTimeout = setTimeout(() => {
-      if (activeRecorder && activeRecorder.state === 'recording') {
-        try { activeRecorder.stop(); } catch (e) {}
-      }
-    }, CHUNK_MS - 250);
-  };
-
-  runChunk();
-  chunkTimer = setInterval(runChunk, CHUNK_MS);
+  setupScriptProcessorFallback(src);
 }
 
-async function sendLiveBlobToGemini(blob, mimeType, apiKey) {
+function setupScriptProcessorFallback(sourceNode) {
+  const vadHelper = window.LiveSubVAD;
+  if (!vadHelper || typeof audioCtx.createScriptProcessor !== 'function') return;
+
+  const vadState = vadHelper.createVocalVadState({
+    sampleRate: 16000,
+    thresholdPct: state.prefs.vadThreshold
+  });
+  let pendingFloat = [];
+  let pendingCount = 0;
+  let preRoll = [];
+  let hangover = 0;
+  let speechActive = false;
+
+  fallbackProcessorNode = audioCtx.createScriptProcessor(2048, 1, 1);
+  fallbackMuteGain = audioCtx.createGain();
+  fallbackMuteGain.gain.value = 0;
+
+  fallbackProcessorNode.onaudioprocess = (ev) => {
+    if (!state.isCapturing) return;
+    vadState.thresholdPct = state.prefs.vadThreshold;
+    const input = ev.inputBuffer.getChannelData(0);
+    const { float16k } = vadHelper.downsampleTo16kInt16(input, audioCtx.sampleRate);
+    pendingFloat.push(float16k);
+    pendingCount += float16k.length;
+
+    while (pendingCount >= 1600) {
+      const merged = new Float32Array(1600);
+      let written = 0;
+      while (written < 1600 && pendingFloat.length > 0) {
+        const head = pendingFloat[0];
+        const need = 1600 - written;
+        if (head.length <= need) {
+          merged.set(head, written);
+          written += head.length;
+          pendingFloat.shift();
+        } else {
+          merged.set(head.subarray(0, need), written);
+          pendingFloat[0] = head.subarray(need);
+          written += need;
+        }
+      }
+      pendingCount -= 1600;
+
+      const res = vadHelper.analyzePcmFrame(vadState, merged);
+      const int16 = new Int16Array(1600);
+      for (let i = 0; i < 1600; i++) {
+        const s = Math.max(-1, Math.min(1, merged[i]));
+        int16[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+      }
+
+      let speechStarted = false;
+      let speechEnded = false;
+      let preRollBuffers = null;
+      if (res.isSpeech) {
+        if (!speechActive) {
+          speechActive = true;
+          speechStarted = true;
+          preRollBuffers = preRoll.splice(0, preRoll.length);
+        }
+        hangover = 4;
+      } else if (speechActive) {
+        if (hangover > 0) hangover--;
+        else {
+          speechActive = false;
+          speechEnded = true;
+        }
+      }
+      if (!speechActive && !speechEnded) {
+        preRoll.push(int16.buffer.slice(0));
+        if (preRoll.length > 3) preRoll.shift();
+      }
+
+      handleProcessedAudioFrame({
+        pcmBuffer: int16.buffer,
+        preRollBuffers,
+        vocalPct: res.vocalPct,
+        isSpeech: speechActive || speechEnded,
+        speechStarted,
+        speechEnded
+      });
+    }
+  };
+
+  sourceNode.connect(fallbackProcessorNode);
+  fallbackProcessorNode.connect(fallbackMuteGain);
+  fallbackMuteGain.connect(audioCtx.destination);
+}
+
+function handleProcessedAudioFrame(frame) {
+  if (!state.isCapturing || state.breakerTripped) return;
+
+  updateMeterUI(frame.vocalPct || 0);
+
+  if (frame.isSpeech) {
+    consecutiveSilenceMs = 0;
+    silenceBucketMs = 0;
+
+    if (liveSession) {
+      if (frame.speechStarted) {
+        liveSession.activeTurnStartedAt = Date.now();
+        if (Array.isArray(frame.preRollBuffers)) {
+          for (const buf of frame.preRollBuffers) {
+            liveSession.sendPcm16Chunk(buf);
+          }
+        }
+      }
+      if (!liveSession.activeTurnStartedAt) {
+        liveSession.activeTurnStartedAt = Date.now();
+      }
+      liveSession.sendPcm16Chunk(frame.pcmBuffer);
+
+      if (frame.speechEnded) {
+        liveSession.sendAudioStreamEnd();
+      }
+    }
+
+    if (currentDraftLatencyMs != null) {
+      setStatusPill('live', `串流翻譯中 · ${(currentDraftLatencyMs / 1000).toFixed(1)}s`);
+    } else if (liveSession) {
+      setStatusPill('live', '串流翻譯中');
+    }
+    return;
+  }
+
+  // Silence / non-vocal BGM frame
+  consecutiveSilenceMs += 100;
+  silenceBucketMs += 100;
+  if (silenceBucketMs >= 5000) {
+    silenceBucketMs -= 5000;
+    if (state.currentSession) {
+      state.currentSession.savedCount = (state.currentSession.savedCount || 0) + 1;
+      persistSessionMeta();
+      updateStatsUI();
+    }
+  }
+
+  if (consecutiveSilenceMs >= 1200) {
+    setStatusPill('silent', '人聲靜默省額中');
+  }
+
+  const limitMs = Math.max(1, Number(state.prefs.silenceLimitMin) || 10) * 60 * 1000;
+  if (consecutiveSilenceMs >= limitMs) {
+    triggerCircuitBreaker(`連續無人聲達 ${state.prefs.silenceLimitMin} 分鐘`);
+  }
+}
+
+function handleLiveInterimTranscript(text, turnStartAt) {
+  if (!state.isCapturing || state.breakerTripped) return;
+  currentDraftOriginal = text;
+  if (!currentDraftTurnStart) {
+    currentDraftTurnStart = turnStartAt || Date.now();
+  }
+
+  if (typeof updateLiveDraftUI === 'function') {
+    updateLiveDraftUI({
+      original: currentDraftOriginal,
+      translated: currentDraftTranslated || '正在同步口譯...',
+      isStreaming: true
+    });
+  }
+
+  const now = Date.now();
+  const shouldSpeculate =
+    text.length >= 8 &&
+    text !== lastSpeculativeText &&
+    now - lastSpeculativeSentAt >= 900;
+
+  if (shouldSpeculate) {
+    lastSpeculativeSentAt = now;
+    lastSpeculativeText = text;
+    runSpeculativeTranslation(text);
+  }
+}
+
+async function runSpeculativeTranslation(text) {
+  if (speculativeAbortController) {
+    try { speculativeAbortController.abort(); } catch (e) {}
+  }
+  speculativeAbortController = new AbortController();
+  const signal = speculativeAbortController.signal;
+
+  try {
+    await streamTranslateText({
+      text,
+      lang: state.lang,
+      glossary: state.glossary,
+      prevLines: state.lines,
+      model: state.prefs.model,
+      signal,
+      onDelta: (_delta, acc) => {
+        if (signal.aborted || !state.isCapturing) return;
+        currentDraftTranslated = acc;
+        if (typeof updateLiveDraftUI === 'function') {
+          updateLiveDraftUI({
+            original: currentDraftOriginal,
+            translated: currentDraftTranslated,
+            isStreaming: true
+          });
+        }
+      }
+    });
+  } catch (e) {
+    // Ignore aborted speculative previews
+  }
+}
+
+async function handleLiveFinalTranscript(text, turnStartAt) {
+  if (!state.isCapturing || state.breakerTripped) return;
+
+  const cap = getEffectiveRequestCap();
+  if (state.currentSession && state.currentSession.requestCount >= cap) {
+    triggerCircuitBreaker(`已達單場請求上限 (${cap} 次)`);
+    return;
+  }
+
+  if (speculativeAbortController) {
+    try { speculativeAbortController.abort(); } catch (e) {}
+    speculativeAbortController = null;
+  }
+  if (finalTranslateAbortController) {
+    try { finalTranslateAbortController.abort(); } catch (e) {}
+  }
+  finalTranslateAbortController = new AbortController();
+  const signal = finalTranslateAbortController.signal;
+
+  currentDraftOriginal = text;
+  const startedAt = turnStartAt || currentDraftTurnStart || Date.now();
+  currentDraftTurnStart = 0;
+  lastSpeculativeText = '';
+
+  if (typeof updateLiveDraftUI === 'function') {
+    updateLiveDraftUI({
+      original: text,
+      translated: currentDraftTranslated || '正在完成翻譯...',
+      isStreaming: true
+    });
+  }
+
   try {
     if (state.currentSession) {
       state.currentSession.requestCount = (state.currentSession.requestCount || 0) + 1;
@@ -308,30 +543,66 @@ async function sendLiveBlobToGemini(blob, mimeType, apiKey) {
       updateStatsUI();
     }
 
-    const base64Audio = await blobToBase64(blob);
-    const result = await requestGeminiSubtitle({
-      base64Audio,
-      mimeType,
-      apiKey: getStoredApiKey() || apiKey,
-      model: state.prefs.model,
+    let firstDeltaAt = 0;
+    const res = await streamTranslateText({
+      text,
       lang: state.lang,
       glossary: state.glossary,
-      prevLines: state.lines
+      prevLines: state.lines,
+      model: state.prefs.model,
+      signal,
+      onDelta: (_delta, acc) => {
+        if (signal.aborted) return;
+        if (!firstDeltaAt) firstDeltaAt = Date.now();
+        currentDraftTranslated = acc;
+        if (typeof updateLiveDraftUI === 'function') {
+          updateLiveDraftUI({
+            original: text,
+            translated: acc,
+            isStreaming: true
+          });
+        }
+      }
     });
 
-    if (result.rateLimited) {
-      backoffMs = result.backoffMs || 15000;
-      showToast('觸發 API 頻率限制 (429)，已自動退避 15 秒', 'amber');
+    if (res && res.rateLimited) {
+      showToast('觸發 API 頻率限制 (429)，已自動暫緩請求', 'amber');
       return;
     }
 
-    if (result.original && result.translated) {
-      await addSubtitleLine(result.original, result.translated);
-    }
+    const finalTranslated = (res && res.translated) ? res.translated : (currentDraftTranslated || text);
+    const doneAt = Date.now();
+    currentDraftLatencyMs = Math.max(180, (firstDeltaAt || doneAt) - startedAt);
+    setStatusPill('live', `串流翻譯中 · ${(currentDraftLatencyMs / 1000).toFixed(1)}s`);
+
+    currentDraftOriginal = '';
+    currentDraftTranslated = '';
+    if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
+    await addSubtitleLine(text, finalTranslated);
   } catch (err) {
-    console.error('Gemini 翻譯失敗:', err);
-    showToast('翻譯請求異常：' + err.message, 'amber');
+    if (err && err.name === 'AbortError') return;
+    console.error('翻譯失敗:', err);
+    showToast('翻譯異常：' + (err.message || '請稍後再試'), 'amber');
   }
+}
+
+function updateMeterUI(pct) {
+  const topFill = document.getElementById('top-meter-fill');
+  const setFill = document.getElementById('settings-vad-fill');
+  if (topFill) topFill.style.width = pct + '%';
+  if (setFill) setFill.style.width = pct + '%';
+}
+
+function updateVadThreshold(val, shouldSave = true) {
+  state.prefs.vadThreshold = parseInt(val, 10) || 18;
+  const lbl = document.getElementById('vad-val-label');
+  const mark = document.getElementById('settings-vad-mark');
+  if (lbl) lbl.textContent = state.prefs.vadThreshold + '%';
+  if (mark) mark.style.left = state.prefs.vadThreshold + '%';
+  if (workletNode && workletNode.port) {
+    workletNode.port.postMessage({ type: 'config', thresholdPct: state.prefs.vadThreshold });
+  }
+  if (shouldSave) savePrefs();
 }
 
 function triggerCircuitBreaker(reason) {
@@ -342,25 +613,30 @@ function triggerCircuitBreaker(reason) {
   if (typeof pauseVodForBreaker === 'function') {
     pauseVodForBreaker(reason);
   }
-  setStatusPill('tripped', '熔斷暫停');
+  setStatusPill('tripped', '靜默暫停');
 
   const banner = document.getElementById('breaker-banner');
-  document.getElementById('breaker-banner-msg').textContent =
-    `已觸發單場省錢熔斷（${reason}），已自動暫停以防額度流失`;
-  banner.classList.remove('hidden');
+  const msg = document.getElementById('breaker-banner-msg');
+  if (msg) {
+    msg.textContent = `已觸發保護機制（${reason}），已自動暫停翻譯`;
+  }
+  if (banner) banner.classList.remove('hidden');
   closeDrawers();
-  showToast('已觸發單場省錢熔斷，自動暫停翻譯', 'amber');
+  showToast(`已自動暫停：${reason}`, 'amber');
 }
 
 function dismissBreakerBanner() {
-  document.getElementById('breaker-banner').classList.add('hidden');
+  const banner = document.getElementById('breaker-banner');
+  if (banner) banner.classList.add('hidden');
 }
 
 function resumeFromBreaker() {
   state.breakerTripped = false;
   consecutiveSilenceMs = 0;
-  if (state.currentSession && state.currentSession.requestCount >= getEffectiveRequestCap()) {
-    state.sessionRequestCap = state.currentSession.requestCount + state.prefs.requestLimit;
+  silenceBucketMs = 0;
+  const cap = getEffectiveRequestCap();
+  if (cap !== Infinity && state.currentSession && state.currentSession.requestCount >= cap) {
+    state.sessionRequestCap = state.currentSession.requestCount + (Number(state.prefs.requestLimit) || 200);
   }
   dismissBreakerBanner();
   setStatusPill('', '待命');
@@ -368,7 +644,7 @@ function resumeFromBreaker() {
     resumeVodFromBreaker();
     return;
   }
-  showToast('已解除熔斷狀態，隨時可重新開始翻譯');
+  showToast('已恢復待命，可隨時繼續翻譯');
 }
 
 function toggleSimulation() {
@@ -379,58 +655,108 @@ function toggleSimulation() {
   }
 }
 
+function clearSimTimers() {
+  if (simTimer) {
+    clearTimeout(simTimer);
+    simTimer = null;
+  }
+  while (simTimers.length > 0) {
+    clearTimeout(simTimers.pop());
+  }
+}
+
 function startSimulation() {
   if (state.isCapturing) stopCapture();
   if (state.mode !== 'live') switchMode('live');
   state.breakerTripped = false;
   dismissBreakerBanner();
+  clearSimTimers();
 
   state.isSimulating = true;
   simIndex = 0;
-  document.getElementById('dock-sim-btn').classList.add('sim-active');
-  setStatusPill('live', '翻譯中');
+  const simBtn = document.getElementById('dock-sim-btn');
+  if (simBtn) simBtn.classList.add('sim-active');
+  setStatusPill('live', '串流翻譯中 · 1.1s');
 
   const scripts = (window.LIVESUB_DATA && window.LIVESUB_DATA.SIM_LINES) || {};
   const script = scripts[state.lang] || scripts.KO || [];
   if (script.length === 0) return;
 
-  const step = async () => {
+  const scheduleNext = () => {
     if (!state.isSimulating) return;
     const item = script[simIndex % script.length];
     simIndex++;
 
     if (item.silence) {
-      updateMeterUI(6);
-      setStatusPill('silent', '靜默省錢');
+      updateMeterUI(5);
+      setStatusPill('silent', '人聲靜默省額中');
+      if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
       if (state.currentSession) {
         state.currentSession.savedCount = (state.currentSession.savedCount || 0) + 1;
-        await persistSessionMeta();
+        persistSessionMeta();
         updateStatsUI();
       }
+      simTimer = setTimeout(scheduleNext, 1600);
       return;
     }
 
-    updateMeterUI(45 + Math.floor(Math.random() * 35));
-    setStatusPill('live', '翻譯中');
-    if (state.currentSession) {
-      state.currentSession.requestCount = (state.currentSession.requestCount || 0) + 1;
-    }
-    await addSubtitleLine(item.original, item.translated);
+    const origTokens = item.original.split(/(\s+)/);
+    const transChars = Array.from(item.translated);
+    let partialOrig = '';
+    let partialTrans = '';
+    const latency = (0.9 + Math.random() * 0.5).toFixed(1);
 
-    const cap = getEffectiveRequestCap();
-    if (state.currentSession && state.currentSession.requestCount >= cap) {
-      triggerCircuitBreaker(`已達單場請求上限 (${cap} 次)`);
+    setStatusPill('live', `串流翻譯中 · ${latency}s`);
+    updateMeterUI(48 + Math.floor(Math.random() * 32));
+
+    // Simulate word-by-word ASR partial appearance (~0.4s) + streaming translation (~1.1s)
+    const steps = 4;
+    for (let s = 1; s <= steps; s++) {
+      const t = setTimeout(() => {
+        if (!state.isSimulating) return;
+        const origCut = Math.ceil((origTokens.length * s) / steps);
+        const transCut = s === 1 ? 0 : Math.ceil((transChars.length * (s - 1)) / (steps - 1));
+        partialOrig = origTokens.slice(0, origCut).join('');
+        partialTrans = transChars.slice(0, transCut).join('');
+        updateMeterUI(40 + Math.floor(Math.random() * 40));
+        if (typeof updateLiveDraftUI === 'function') {
+          updateLiveDraftUI({
+            original: partialOrig,
+            translated: partialTrans || '正在即時口譯...',
+            isStreaming: true
+          });
+        }
+      }, s * 280);
+      simTimers.push(t);
     }
+
+    const commitTimer = setTimeout(async () => {
+      if (!state.isSimulating) return;
+      if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
+      if (state.currentSession) {
+        state.currentSession.requestCount = (state.currentSession.requestCount || 0) + 1;
+      }
+      await addSubtitleLine(item.original, item.translated);
+
+      const cap = getEffectiveRequestCap();
+      if (cap !== Infinity && state.currentSession && state.currentSession.requestCount >= cap) {
+        triggerCircuitBreaker(`已達單場請求上限 (${cap} 次)`);
+        return;
+      }
+      simTimer = setTimeout(scheduleNext, 900);
+    }, 1500);
+    simTimers.push(commitTimer);
   };
 
-  step();
-  simTimer = setInterval(step, 2600);
+  scheduleNext();
 }
 
 function stopSimulation() {
   state.isSimulating = false;
-  if (simTimer) { clearInterval(simTimer); simTimer = null; }
-  document.getElementById('dock-sim-btn').classList.remove('sim-active');
+  clearSimTimers();
+  if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
+  const simBtn = document.getElementById('dock-sim-btn');
+  if (simBtn) simBtn.classList.remove('sim-active');
   updateMeterUI(0);
   if (!state.breakerTripped && !state.isCapturing) {
     setStatusPill('', '待命');

@@ -1,78 +1,61 @@
 /* ==========================================================================
-   LiveSub Studio v3.0 - Gemini BYOK Client, MIME Probe & JSON Parser
+   LiveSub Studio v4.0 - Cloud Zero-Key Client, Streaming WebSocket & SSE
    ========================================================================== */
-function pickSupportedAudioMimeType() {
-  const candidates = [
-    'audio/webm;codecs=opus',
-    'audio/webm',
-    'audio/mp4',
-    'audio/ogg;codecs=opus',
-    ''
-  ];
 
-  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
-    return { recorderMimeType: '', inlineMimeType: 'audio/webm' };
+const GEMINI_REST_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
+const GEMINI_WS_BASE = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
+
+const LANG_TO_BCP47_CLIENT = {
+  KO: ['ko-KR'],
+  JA: ['ja-JP'],
+  EN: ['en-US'],
+  AUTO: []
+};
+
+function resolveBackendBaseUrl() {
+  const stored = typeof getStoredBackendUrl === 'function' ? getStoredBackendUrl() : '';
+  if (stored) return stored.replace(/\/+$/, '');
+
+  const configured = (window.LIVESUB_DATA && window.LIVESUB_DATA.DEFAULT_BACKEND_URL)
+    ? String(window.LIVESUB_DATA.DEFAULT_BACKEND_URL).trim()
+    : '';
+  if (configured) return configured.replace(/\/+$/, '');
+
+  if (window.location && /^https?:$/i.test(window.location.protocol)) {
+    return window.location.origin.replace(/\/+$/, '');
   }
-
-  for (const mime of candidates) {
-    if (!mime) {
-      return { recorderMimeType: '', inlineMimeType: 'audio/webm' };
-    }
-    try {
-      if (MediaRecorder.isTypeSupported(mime)) {
-        return {
-          recorderMimeType: mime,
-          inlineMimeType: mime.split(';')[0]
-        };
-      }
-    } catch (e) {}
-  }
-
-  return { recorderMimeType: '', inlineMimeType: 'audio/webm' };
+  return '';
 }
 
-function parseGeminiSubtitleJson(rawText) {
-  const emptyResult = { original: '', translated: '' };
-  if (typeof rawText !== 'string' || !rawText.trim()) {
-    return emptyResult;
+async function probeCloudBackend() {
+  const base = resolveBackendBaseUrl();
+  if (!base) {
+    return { cloudReady: false, offline: true, baseUrl: '' };
   }
 
-  let cleaned = rawText.trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-
-  const tryExtract = (str) => {
-    const parsed = JSON.parse(str);
-    const obj = Array.isArray(parsed) ? parsed[0] : parsed;
-    if (!obj || typeof obj !== 'object') return emptyResult;
-    return {
-      original: String(obj.original != null ? obj.original : '').trim(),
-      translated: String(obj.translated != null ? obj.translated : '').trim()
-    };
-  };
-
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2200);
   try {
-    return tryExtract(cleaned);
+    const res = await fetch(`${base}/api/health`, {
+      method: 'GET',
+      signal: controller.signal,
+      cache: 'no-store'
+    });
+    if (!res.ok) {
+      return { cloudReady: false, offline: true, baseUrl: base };
+    }
+    const data = await res.json();
+    return {
+      cloudReady: Boolean(data && data.cloudReady),
+      offline: false,
+      baseUrl: base,
+      liveModel: data.liveModel || 'gemini-transcribe-live-1',
+      translateModel: data.translateModel || 'gemini-2.5-flash'
+    };
   } catch (e) {
-    const firstObj = cleaned.indexOf('{');
-    const lastObj = cleaned.lastIndexOf('}');
-    if (firstObj !== -1 && lastObj > firstObj) {
-      try {
-        return tryExtract(cleaned.slice(firstObj, lastObj + 1));
-      } catch (innerErr) {}
-    }
-
-    const firstArr = cleaned.indexOf('[');
-    const lastArr = cleaned.lastIndexOf(']');
-    if (firstArr !== -1 && lastArr > firstArr) {
-      try {
-        return tryExtract(cleaned.slice(firstArr, lastArr + 1));
-      } catch (innerErr) {}
-    }
-
-    console.warn('Gemini JSON 解析容錯跳過非預期格式:', cleaned.slice(0, 120));
-    return emptyResult;
+    return { cloudReady: false, offline: true, baseUrl: base };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -87,81 +70,557 @@ function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
-function blobToBase64(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const res = String(reader.result || '');
-      const comma = res.indexOf(',');
-      resolve(comma >= 0 ? res.slice(comma + 1) : res);
-    };
-    reader.onerror = () => reject(reader.error || new Error('音訊讀取失敗'));
-    reader.readAsDataURL(blob);
-  });
+async function decodeWsDataToText(data) {
+  if (typeof data === 'string') return data;
+  if (typeof Blob !== 'undefined' && data instanceof Blob) {
+    return await data.text();
+  }
+  if (data instanceof ArrayBuffer) {
+    return new TextDecoder().decode(data);
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new TextDecoder().decode(data);
+  }
+  return '';
 }
 
-async function requestGeminiSubtitle({
-  base64Audio,
-  mimeType,
-  apiKey,
-  model,
-  lang,
-  glossary,
-  prevLines,
-  signal
-}) {
-  const activeGlossary = (glossary || [])
+function extractCustomVocabulary(glossary) {
+  const set = new Set();
+  for (const g of glossary || []) {
+    if (!g || g.enabled === false) continue;
+    const src = String(g.src != null ? g.src : (g.source || '')).trim();
+    const tgt = String(g.tgt != null ? g.tgt : (g.target || '')).trim();
+    if (src) set.add(src);
+    if (tgt && tgt.length <= 32) set.add(tgt);
+    if (set.size >= 200) break;
+  }
+  return Array.from(set);
+}
+
+function buildLocalLiveSetup({ lang, glossary, liveModel }) {
+  const key = String(lang || 'KO').toUpperCase();
+  const languageCodes = Object.prototype.hasOwnProperty.call(LANG_TO_BCP47_CLIENT, key)
+    ? LANG_TO_BCP47_CLIENT[key]
+    : ['ko-KR'];
+  const vocab = extractCustomVocabulary(glossary);
+
+  const inputAudioTranscription = { languageCodes };
+  if (vocab.length > 0) {
+    inputAudioTranscription.customVocabulary = vocab;
+  }
+
+  return {
+    model: `models/${String(liveModel || 'gemini-transcribe-live-1').replace(/^models\//, '')}`,
+    generationConfig: {
+      responseModalities: ['TEXT']
+    },
+    inputAudioTranscription
+  };
+}
+
+class GeminiLiveSession {
+  constructor(options = {}) {
+    this.lang = options.lang || 'KO';
+    this.glossary = options.glossary || [];
+    this.onInterim = options.onInterim || (() => {});
+    this.onFinal = options.onFinal || (() => {});
+    this.onStatus = options.onStatus || (() => {});
+    this.onError = options.onError || (() => {});
+
+    this.activeWs = null;
+    this.pendingSwapWs = null;
+    this.closedByUser = false;
+    this.softRotateAt = 0;
+    this.hardRotateTimer = null;
+    this.rotationInProgress = false;
+    this.isSpeechActive = false;
+    this.activeTurnStartedAt = 0;
+    this.lastInterimText = '';
+    this.connectionMode = 'cloud';
+  }
+
+  async fetchConnectionTicket() {
+    const base = resolveBackendBaseUrl();
+    const vocab = extractCustomVocabulary(this.glossary);
+    const personalKey = typeof getStoredApiKey === 'function' ? getStoredApiKey() : '';
+
+    if (base && state && state.cloudStatus === 'ready') {
+      const res = await fetch(`${base}/api/live-token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          lang: this.lang,
+          customVocabulary: vocab
+        })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.ok && data.wsUrl) {
+          this.connectionMode = data.mode || 'ephemeral';
+          return data;
+        }
+      }
+    }
+
+    if (personalKey && personalKey.length > 10) {
+      this.connectionMode = 'byok';
+      return {
+        ok: true,
+        mode: 'byok',
+        wsUrl: `${GEMINI_WS_BASE}?key=${encodeURIComponent(personalKey)}`,
+        relayWsUrl: '',
+        setup: buildLocalLiveSetup({
+          lang: this.lang,
+          glossary: this.glossary,
+          liveModel: 'gemini-transcribe-live-1'
+        })
+      };
+    }
+
+    throw new Error('雲端服務尚未連線，請確認後端 Worker 或於設定填入備援金鑰');
+  }
+
+  openSocketWithTicket(ticket, tryRelayFallback = true) {
+    return new Promise((resolve, reject) => {
+      const targetUrl = ticket.wsUrl;
+      const ws = new WebSocket(targetUrl);
+      let settled = false;
+      const timeout = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try { ws.close(); } catch (e) {}
+          reject(new Error('串流連線逾時'));
+        }
+      }, 7000);
+
+      ws.addEventListener('open', () => {
+        try {
+          ws.send(JSON.stringify({ setup: ticket.setup }));
+        } catch (e) {}
+      });
+
+      ws.addEventListener('message', async (event) => {
+        try {
+          const text = await decodeWsDataToText(event.data);
+          if (!text) return;
+          const msg = JSON.parse(text);
+          if (!settled && msg.setupComplete) {
+            settled = true;
+            clearTimeout(timeout);
+            resolve(ws);
+            return;
+          }
+          if (ws === this.activeWs) {
+            this.handleServerMessage(msg);
+          }
+        } catch (e) {}
+      });
+
+      ws.addEventListener('error', () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timeout);
+          if (tryRelayFallback && ticket.relayWsUrl && ticket.wsUrl !== ticket.relayWsUrl) {
+            this.connectionMode = 'relay';
+            this.openSocketWithTicket({ ...ticket, wsUrl: ticket.relayWsUrl }, false)
+              .then(resolve)
+              .catch(reject);
+            return;
+          }
+          reject(new Error('串流 WebSocket 連線失敗'));
+        }
+      });
+
+      ws.addEventListener('close', (e) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timeout);
+          if (tryRelayFallback && ticket.relayWsUrl && ticket.wsUrl !== ticket.relayWsUrl) {
+            this.connectionMode = 'relay';
+            this.openSocketWithTicket({ ...ticket, wsUrl: ticket.relayWsUrl }, false)
+              .then(resolve)
+              .catch(reject);
+            return;
+          }
+          reject(new Error(`串流連線中斷 (${e.code || 1006})`));
+          return;
+        }
+        if (ws === this.activeWs && !this.closedByUser && !this.rotationInProgress) {
+          this.reconnectInBackground();
+        }
+      });
+    });
+  }
+
+  async connect() {
+    this.closedByUser = false;
+    const ticket = await this.fetchConnectionTicket();
+    this.activeWs = await this.openSocketWithTicket(ticket, true);
+    this.scheduleRotationTimers();
+    this.onStatus(this.connectionMode);
+  }
+
+  scheduleRotationTimers() {
+    if (this.hardRotateTimer) {
+      clearTimeout(this.hardRotateTimer);
+      this.hardRotateTimer = null;
+    }
+    this.softRotateAt = Date.now() + 8.5 * 60 * 1000;
+    this.hardRotateTimer = setTimeout(() => {
+      if (!this.closedByUser) {
+        this.rotateSession();
+      }
+    }, 9.5 * 60 * 1000);
+  }
+
+  async rotateSession() {
+    if (this.closedByUser || this.rotationInProgress) return;
+    this.rotationInProgress = true;
+    try {
+      const ticket = await this.fetchConnectionTicket();
+      const nextWs = await this.openSocketWithTicket(ticket, true);
+      if (this.closedByUser) {
+        try { nextWs.close(1000, 'closed'); } catch (e) {}
+        return;
+      }
+      const oldWs = this.activeWs;
+      this.activeWs = nextWs;
+      this.scheduleRotationTimers();
+      if (oldWs) {
+        try { oldWs.close(1000, 'session rotated'); } catch (e) {}
+      }
+    } catch (e) {
+      this.onError(e);
+    } finally {
+      this.rotationInProgress = false;
+    }
+  }
+
+  async reconnectInBackground() {
+    if (this.closedByUser || this.rotationInProgress) return;
+    await this.rotateSession();
+  }
+
+  handleServerMessage(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.goAway) {
+      this.rotateSession();
+      return;
+    }
+
+    const sc = msg.serverContent;
+    if (!sc) return;
+
+    const interim = sc.interimInputTranscription || sc.interim_input_transcription;
+    if (interim && typeof interim.text === 'string' && interim.text.trim()) {
+      const clean = interim.text.trim();
+      if (clean !== this.lastInterimText) {
+        this.lastInterimText = clean;
+        this.onInterim(clean, this.activeTurnStartedAt || Date.now());
+      }
+    }
+
+    const finalInput = sc.inputTranscription || sc.input_transcription;
+    if (finalInput && typeof finalInput.text === 'string' && finalInput.text.trim()) {
+      const cleanFinal = finalInput.text.trim();
+      const startedAt = this.activeTurnStartedAt || Date.now();
+      this.lastInterimText = '';
+      this.activeTurnStartedAt = 0;
+      this.onFinal(cleanFinal, startedAt);
+    }
+  }
+
+  sendPcm16Chunk(arrayBuffer) {
+    if (!this.activeWs || this.activeWs.readyState !== 1) return;
+    const base64 = arrayBufferToBase64(arrayBuffer);
+    this.activeWs.send(JSON.stringify({
+      realtimeInput: {
+        audio: {
+          mimeType: 'audio/pcm;rate=16000',
+          data: base64
+        }
+      }
+    }));
+  }
+
+  sendAudioStreamEnd() {
+    if (!this.activeWs || this.activeWs.readyState !== 1) return;
+    this.activeWs.send(JSON.stringify({
+      realtimeInput: {
+        audioStreamEnd: true
+      }
+    }));
+    if (!this.closedByUser && Date.now() >= this.softRotateAt) {
+      this.rotateSession();
+    }
+  }
+
+  close() {
+    this.closedByUser = true;
+    if (this.hardRotateTimer) {
+      clearTimeout(this.hardRotateTimer);
+      this.hardRotateTimer = null;
+    }
+    if (this.activeWs) {
+      try { this.activeWs.close(1000, 'user stopped'); } catch (e) {}
+      this.activeWs = null;
+    }
+  }
+}
+
+function buildDirectTranslatePrompt(text, lang, glossary, prevLines) {
+  const glossaryList = (glossary || [])
     .filter(g => g.enabled !== false && (g.src || g.source) && (g.tgt || g.target))
     .map(g => `${g.src || g.source} -> ${g.tgt || g.target}`)
     .join(', ');
-
   const prevCtx = (prevLines || [])
-    .slice(-2)
+    .slice(-3)
     .map(l => l.translated)
     .filter(Boolean)
     .join(' / ');
+  return `你是追星直播即時口譯員。請將以下逐字稿精準翻成台灣繁體中文，保留親切自然的說話語氣。\n來源語言：${lang || 'KO'}\n專有名詞對照：${glossaryList || '無'}\n前文脈絡：${prevCtx || '無'}\n規則：只輸出繁體中文譯文，不加解釋或原文。\n原文：${text}`;
+}
 
-  const prompt = `你是 fromm 追星直播即時口譯員。音訊語言：${lang || 'KO'}。目標語言：台灣繁體中文（保留偶像親切寵粉的自然口語）。
-專有名詞對照：${activeGlossary || '無'}
-前文脈絡：${prevCtx || '無'}
-若無清晰人聲請回傳 {"original":"","translated":""}。否則嚴格回傳 JSON：{"original":"原文","translated":"繁體中文翻譯"}`;
+async function readSseTextStream(res, onDelta, isUpstreamGemini = false) {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let accumulated = '';
 
-  const cleanMime = String(mimeType || 'audio/webm').split(';')[0] || 'audio/webm';
-  const modelName = model || 'gemini-2.5-flash';
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const processLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) return;
+    const raw = trimmed.slice(5).trim();
+    if (!raw || raw === '[DONE]') return;
+    try {
+      const obj = JSON.parse(raw);
+      if (isUpstreamGemini) {
+        const parts = obj?.candidates?.[0]?.content?.parts || [];
+        let delta = '';
+        for (const p of parts) {
+          if (typeof p.text === 'string') delta += p.text;
+        }
+        if (delta) {
+          accumulated += delta;
+          if (onDelta) onDelta(delta, accumulated);
+        }
+      } else {
+        if (typeof obj.delta === 'string' && obj.delta) {
+          accumulated += obj.delta;
+          if (onDelta) onDelta(obj.delta, accumulated);
+        } else if (obj.done && typeof obj.translated === 'string' && !accumulated) {
+          accumulated = obj.translated;
+          if (onDelta) onDelta(accumulated, accumulated);
+        }
+      }
+    } catch (e) {}
+  };
 
-  const res = await fetch(url, {
-    method: 'POST',
-    signal,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{
-        parts: [
-          { text: prompt },
-          { inlineData: { mimeType: cleanMime, data: base64Audio } }
-        ]
-      }],
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+    for (const line of lines) processLine(line);
+  }
+  if (buffer) processLine(buffer);
+  return accumulated.trim();
+}
+
+async function streamTranslateText({
+  text,
+  lang,
+  glossary,
+  prevLines,
+  model,
+  signal,
+  onDelta
+}) {
+  const cleanText = String(text || '').trim();
+  if (!cleanText) return { ok: true, translated: '' };
+
+  const base = resolveBackendBaseUrl();
+  const personalKey = typeof getStoredApiKey === 'function' ? getStoredApiKey() : '';
+
+  if (base && state && state.cloudStatus === 'ready') {
+    const res = await fetch(`${base}/api/translate-stream`, {
+      method: 'POST',
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: cleanText,
+        lang: lang || 'KO',
+        glossary: glossary || [],
+        prevLines: (prevLines || []).slice(-3)
+      })
+    });
+
+    if (res.status === 429) {
+      return { ok: false, rateLimited: true, backoffMs: 8000 };
+    }
+    if (!res.ok) {
+      throw new Error(`翻譯服務錯誤 (${res.status})`);
+    }
+    const contentType = res.headers.get('content-type') || '';
+    if (contentType.includes('text/event-stream')) {
+      const translated = await readSseTextStream(res, onDelta, false);
+      return { ok: true, translated };
+    }
+    const json = await res.json();
+    return { ok: true, translated: String(json.translated || '').trim() };
+  }
+
+  if (personalKey && personalKey.length > 10) {
+    const modelName = model || 'gemini-2.5-flash';
+    const url = `${GEMINI_REST_BASE}${encodeURIComponent(modelName)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(personalKey)}`;
+    const prompt = buildDirectTranslatePrompt(cleanText, lang, glossary, prevLines);
+    const body = {
+      contents: [{ parts: [{ text: prompt }] }],
       generationConfig: {
         temperature: 0.2,
-        responseMimeType: 'application/json'
+        thinkingConfig: { thinkingBudget: 0 }
       }
-    })
-  });
-
-  if (res.status === 429) {
-    return { ok: false, rateLimited: true, backoffMs: 15000 };
+    };
+    const res = await fetch(url, {
+      method: 'POST',
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (res.status === 429) {
+      return { ok: false, rateLimited: true, backoffMs: 12000 };
+    }
+    if (!res.ok) {
+      throw new Error(`API 錯誤 (${res.status})`);
+    }
+    const translated = await readSseTextStream(res, onDelta, true);
+    return { ok: true, translated };
   }
-  if (!res.ok) {
-    throw new Error(`API 錯誤 (${res.status})`);
-  }
 
-  const data = await res.json();
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-  const parsed = parseGeminiSubtitleJson(text);
-  return {
-    ok: true,
-    rateLimited: false,
-    original: parsed.original,
-    translated: parsed.translated
+  throw new Error('缺少可用的雲端連線或備援金鑰');
+}
+
+function parseVodSegmentsClient(rawText, durationSec = 10) {
+  const dur = Math.max(0.5, Number(durationSec) || 10);
+  if (typeof rawText !== 'string' || !rawText.trim()) return [];
+  const cleaned = rawText.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const extract = (s) => {
+    const parsed = JSON.parse(s);
+    let arr = [];
+    if (Array.isArray(parsed)) arr = parsed;
+    else if (parsed && Array.isArray(parsed.segments)) arr = parsed.segments;
+    else if (parsed && typeof parsed === 'object' && (parsed.original || parsed.translated)) arr = [parsed];
+    return arr
+      .map((item) => {
+        const original = String(item.original || '').trim();
+        const translated = String(item.translated || '').trim();
+        if (!original && !translated) return null;
+        const offsetSec = Number.isFinite(Number(item.offsetSec))
+          ? Math.max(0, Math.min(dur - 0.1, Number(item.offsetSec)))
+          : 0;
+        const endOffsetSec = Number.isFinite(Number(item.endOffsetSec))
+          ? Math.max(offsetSec + 0.3, Math.min(dur, Number(item.endOffsetSec)))
+          : dur;
+        return {
+          offsetSec: Number(offsetSec.toFixed(2)),
+          endOffsetSec: Number(endOffsetSec.toFixed(2)),
+          original: original || translated,
+          translated: translated || original
+        };
+      })
+      .filter(Boolean);
   };
+  try {
+    return extract(cleaned);
+  } catch (e) {
+    const first = cleaned.indexOf('{');
+    const last = cleaned.lastIndexOf('}');
+    if (first !== -1 && last > first) {
+      try { return extract(cleaned.slice(first, last + 1)); } catch (err) {}
+    }
+    return [];
+  }
+}
+
+async function requestVodSegmentSubtitle({
+  base64Audio,
+  mimeType,
+  durationSec,
+  lang,
+  glossary,
+  prevLines,
+  model,
+  signal
+}) {
+  const base = resolveBackendBaseUrl();
+  const personalKey = typeof getStoredApiKey === 'function' ? getStoredApiKey() : '';
+
+  if (base && state && state.cloudStatus === 'ready') {
+    const res = await fetch(`${base}/api/vod-chunk`, {
+      method: 'POST',
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        base64Audio,
+        mimeType: mimeType || 'audio/wav',
+        durationSec: durationSec || 10,
+        lang: lang || 'KO',
+        glossary: glossary || [],
+        prevLines: (prevLines || []).slice(-3)
+      })
+    });
+    if (res.status === 429) {
+      return { ok: false, rateLimited: true, backoffMs: 12000 };
+    }
+    if (!res.ok) {
+      throw new Error(`VOD 轉錄服務錯誤 (${res.status})`);
+    }
+    const data = await res.json();
+    return { ok: true, segments: Array.isArray(data.segments) ? data.segments : [] };
+  }
+
+  if (personalKey && personalKey.length > 10) {
+    const activeGlossary = (glossary || [])
+      .filter(g => g.enabled !== false && (g.src || g.source) && (g.tgt || g.target))
+      .map(g => `${g.src || g.source} -> ${g.tgt || g.target}`)
+      .join(', ');
+    const prevCtx = (prevLines || []).slice(-2).map(l => l.translated).filter(Boolean).join(' / ');
+    const dur = Math.max(1, Number(durationSec) || 10);
+    const prompt = `你是追星直播回放字幕師。音訊約 ${dur.toFixed(1)} 秒，語言：${lang || 'KO'}。\n專有名詞對照：${activeGlossary || '無'}\n前文脈絡：${prevCtx || '無'}\n若無清晰人聲請回傳 {"segments":[]}。否則依句子分段回傳嚴格 JSON：{"segments":[{"offsetSec":0,"endOffsetSec":4.5,"original":"原文","translated":"台灣繁體中文"}]}`;
+
+    const modelName = model || 'gemini-2.5-flash';
+    const url = `${GEMINI_REST_BASE}${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(personalKey)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{
+          parts: [
+            { text: prompt },
+            { inlineData: { mimeType: 'audio/wav', data: base64Audio } }
+          ]
+        }],
+        generationConfig: {
+          temperature: 0.2,
+          responseMimeType: 'application/json',
+          thinkingConfig: { thinkingBudget: 0 }
+        }
+      })
+    });
+
+    if (res.status === 429) {
+      return { ok: false, rateLimited: true, backoffMs: 15000 };
+    }
+    if (!res.ok) {
+      throw new Error(`API 錯誤 (${res.status})`);
+    }
+    const data = await res.json();
+    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    return { ok: true, segments: parseVodSegmentsClient(raw, dur) };
+  }
+
+  throw new Error('缺少可用的雲端連線或備援金鑰');
 }

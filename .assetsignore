@@ -1,0 +1,8 @@
+worker
+tests
+.git
+.github
+wrangler.toml
+.assetsignore
+README.md
+node_modules

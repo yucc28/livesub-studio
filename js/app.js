@@ -1,5 +1,5 @@
 /* ==========================================================================
-   LiveSub Studio v3.0 - Main UI State, Theater/PiP & Export Controller
+   LiveSub Studio v4.0 - Main UI State, Streaming Draft, Search & Export
    ========================================================================== */
 const state = {
   mode: 'live',
@@ -17,11 +17,17 @@ const state = {
   vodLines: [],
   vodDuration: 32,
   isVodDemo: true,
+  cloudStatus: 'probing',
+  cloudUrl: '',
+  liveModelName: 'gemini-transcribe-live-1',
+  translateModelName: 'gemini-2.5-flash',
+  searchQuery: '',
+  starOnly: false,
   prefs: {
     model: 'gemini-2.5-flash',
     vadThreshold: 18,
     silenceLimitMin: 10,
-    requestLimit: 200
+    requestLimit: 0
   }
 };
 
@@ -36,6 +42,8 @@ async function bootstrapApp() {
   initAudioLifecycleListeners();
   bindGlobalKeyboardShortcuts();
 
+  const cloudPromise = refreshCloudBackendStatus();
+
   try {
     await openDB();
     await seedGlossaryIfNeeded();
@@ -49,6 +57,7 @@ async function bootstrapApp() {
     showToast('IndexedDB 初始化失敗，將以暫存模式運作', 'amber');
   }
 
+  await cloudPromise;
   setupVodDragDrop();
   syncSpeakerOptUI();
   setLang(state.lang);
@@ -59,6 +68,53 @@ if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', bootstrapApp);
 } else {
   bootstrapApp();
+}
+
+async function refreshCloudBackendStatus() {
+  if (typeof probeCloudBackend !== 'function') return;
+  const info = await probeCloudBackend();
+  state.cloudUrl = info.baseUrl || '';
+  if (info.liveModel) state.liveModelName = info.liveModel;
+  if (info.translateModel) state.translateModelName = info.translateModel;
+
+  const badge = document.getElementById('cloud-status-badge');
+  const desc = document.getElementById('cloud-status-desc');
+  const emptyDesc = document.getElementById('live-empty-desc');
+  const personalKeyLen = typeof getStoredApiKey === 'function' ? getStoredApiKey().length : 0;
+
+  if (info.cloudReady) {
+    state.cloudStatus = 'ready';
+    if (badge) {
+      badge.textContent = '雲端串流已就緒 (免填金鑰)';
+      badge.className = 'badge-ok';
+    }
+    if (desc) {
+      desc.textContent = `已連線至免金鑰串流後端，採用 ${state.liveModelName} 搭配語音斷句與 SSE 即時口譯。`;
+    }
+    if (emptyDesc) {
+      emptyDesc.textContent = '免填 API Key，點擊下方「開始翻譯」即可擷取 fromm 分頁音訊或外放麥克風，兩秒內呈現即時雙語字幕。';
+    }
+  } else if (!info.offline) {
+    state.cloudStatus = 'missing_key';
+    if (badge) {
+      badge.textContent = '後端未設定金鑰';
+      badge.className = 'badge-muted';
+    }
+    if (desc) {
+      desc.textContent = '已連線至後端節點，但伺服器尚未設定 GEMINI_API_KEY。站長設定完成後訪客即可免金鑰使用。';
+    }
+  } else {
+    state.cloudStatus = 'offline';
+    if (badge) {
+      badge.textContent = personalKeyLen > 10 ? '使用個人備援金鑰' : '尚未連接雲端後端';
+      badge.className = personalKeyLen > 10 ? 'badge-ok' : 'badge-muted';
+    }
+    if (desc) {
+      desc.textContent = personalKeyLen > 10
+        ? '雲端後端離線中，目前自動使用進階設定中的個人備援金鑰直連。'
+        : '找不到同網域 Worker 後端。若網站架於 GitHub Pages，請於下方進階設定填入 Worker 網址或個人備援金鑰。';
+    }
+  }
 }
 
 function bindGlobalKeyboardShortcuts() {
@@ -79,17 +135,23 @@ function bindGlobalKeyboardShortcuts() {
 
 function loadPrefsAndKey() {
   const savedKey = getStoredApiKey();
-  document.getElementById('api-key-input').value = savedKey;
+  const keyInput = document.getElementById('api-key-input');
+  if (keyInput) keyInput.value = savedKey;
+
+  const savedBackend = typeof getStoredBackendUrl === 'function' ? getStoredBackendUrl() : '';
+  const backendInput = document.getElementById('backend-url-input');
+  if (backendInput) backendInput.value = savedBackend;
 
   const loaded = loadStoredPrefs({ ...state.prefs, speakerOpt: true, lang: 'KO' });
+  const rawReqLimit = loaded.requestLimit !== undefined ? Number(loaded.requestLimit) : 0;
   state.prefs = {
     model: loaded.model || 'gemini-2.5-flash',
     vadThreshold: Number(loaded.vadThreshold) || 18,
     silenceLimitMin: Number(loaded.silenceLimitMin) || 10,
-    requestLimit: Number(loaded.requestLimit) || 200
+    requestLimit: Number.isFinite(rawReqLimit) && rawReqLimit >= 0 ? rawReqLimit : 0
   };
   if (typeof loaded.speakerOpt === 'boolean') state.speakerOpt = loaded.speakerOpt;
-  if (loaded.lang && ['KO', 'JA', 'EN'].includes(loaded.lang)) state.lang = loaded.lang;
+  if (loaded.lang && ['AUTO', 'KO', 'JA', 'EN'].includes(loaded.lang)) state.lang = loaded.lang;
 
   document.getElementById('model-select').value = state.prefs.model;
   document.getElementById('vad-range').value = state.prefs.vadThreshold;
@@ -100,7 +162,8 @@ function loadPrefsAndKey() {
 function savePrefs() {
   state.prefs.model = document.getElementById('model-select').value;
   state.prefs.silenceLimitMin = Math.max(1, parseInt(document.getElementById('silence-limit-input').value, 10) || 10);
-  state.prefs.requestLimit = Math.max(10, parseInt(document.getElementById('req-limit-input').value, 10) || 200);
+  const reqVal = parseInt(document.getElementById('req-limit-input').value, 10);
+  state.prefs.requestLimit = Number.isFinite(reqVal) && reqVal > 0 ? reqVal : 0;
   saveStoredPrefs({
     ...state.prefs,
     speakerOpt: state.speakerOpt,
@@ -110,6 +173,14 @@ function savePrefs() {
 
 function saveApiKey(val) {
   setStoredApiKey(val);
+  refreshCloudBackendStatus();
+}
+
+function saveBackendUrl(val) {
+  if (typeof setStoredBackendUrl === 'function') {
+    setStoredBackendUrl(val);
+  }
+  refreshCloudBackendStatus();
 }
 
 function clearApiKey() {
@@ -119,7 +190,8 @@ function clearApiKey() {
   input.type = 'password';
   const btn = document.getElementById('toggle-key-mask-btn');
   if (btn) btn.textContent = '顯示';
-  showToast('已清除本機 Gemini API Key');
+  refreshCloudBackendStatus();
+  showToast('已清除本機備援 Gemini API Key');
 }
 
 function toggleKeyMask() {
@@ -206,7 +278,7 @@ async function loadSession(sessionId, autoSwitchStage = true) {
     if (typeof updateVodTranscribeBar === 'function') {
       updateVodTranscribeBar({
         pct: 100,
-        status: `已載入歷史回放轉錄場次：共 ${rows.length} 句字幕（點擊時間戳檢視）`,
+        status: `已載入歷史回放轉錄場次：共 ${rows.length} 句字幕（點擊時間戳跳轉檢視）`,
         showCancel: false,
         showRerun: Boolean(typeof currentVodAudioBuffer !== 'undefined' && currentVodAudioBuffer)
       });
@@ -246,7 +318,7 @@ function setSource(src) {
 
 function setLang(lang) {
   state.lang = lang;
-  ['KO', 'JA', 'EN'].forEach(l => {
+  ['AUTO', 'KO', 'JA', 'EN'].forEach(l => {
     const dockBtn = document.getElementById('lang-' + l);
     if (dockBtn) dockBtn.classList.toggle('active', l === lang);
     const vodBtn = document.getElementById('vod-lang-' + l);
@@ -270,16 +342,21 @@ function toggleSpeakerOpt(explicitVal) {
 function syncSpeakerOptUI() {
   const pill = document.getElementById('dock-speaker-btn');
   const sw = document.getElementById('settings-speaker-toggle');
-  pill.textContent = `外放優化: ${state.speakerOpt ? '開' : '關'}`;
-  pill.classList.toggle('on', state.speakerOpt);
-  sw.checked = state.speakerOpt;
+  if (pill) {
+    pill.textContent = `外放優化: ${state.speakerOpt ? '開' : '關'}`;
+    pill.classList.toggle('on', state.speakerOpt);
+  }
+  if (sw) sw.checked = state.speakerOpt;
 }
 
 function openDrawer(name) {
   closeDrawers();
   document.getElementById('drawer-backdrop').classList.add('open');
   document.getElementById('drawer-' + name).classList.add('open');
-  if (name === 'settings') refreshSessionListUI();
+  if (name === 'settings') {
+    refreshSessionListUI();
+    refreshCloudBackendStatus();
+  }
 }
 
 function closeDrawers() {
@@ -313,6 +390,97 @@ function showToast(msg, variant = '') {
 }
 
 /* ==========================================================================
+   Subtitle Search, Star Filtering & Live Streaming Draft Row
+   ========================================================================== */
+function setSubtitleSearch(val) {
+  state.searchQuery = String(val || '').trim();
+  ['live-search-input', 'vod-search-input'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el && el.value !== val) el.value = val;
+  });
+  renderLiveStage();
+  if (state.mode === 'vod') renderVodList();
+}
+
+function toggleStarFilter() {
+  state.starOnly = !state.starOnly;
+  ['live-star-filter', 'vod-star-filter'].forEach(id => {
+    const btn = document.getElementById(id);
+    if (btn) {
+      btn.classList.toggle('active', state.starOnly);
+      btn.setAttribute('aria-pressed', String(state.starOnly));
+    }
+  });
+  renderLiveStage();
+  if (state.mode === 'vod') renderVodList();
+}
+
+function filterSubtitleList(list) {
+  const q = state.searchQuery.toLowerCase();
+  return (list || []).filter(item => {
+    if (state.starOnly && !item.starred) return false;
+    if (!q) return true;
+    const orig = String(item.original || '').toLowerCase();
+    const trans = String(item.translated || '').toLowerCase();
+    return orig.includes(q) || trans.includes(q);
+  });
+}
+
+function isStageNearBottom() {
+  const wrap = document.getElementById('stage-wrapper');
+  if (!wrap) return true;
+  return wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 120;
+}
+
+function scrollStageToBottom() {
+  const wrap = document.getElementById('stage-wrapper');
+  if (wrap) wrap.scrollTop = wrap.scrollHeight;
+}
+
+function updateLiveDraftUI({ original, translated }) {
+  const empty = document.getElementById('live-empty');
+  const list = document.getElementById('live-list');
+  const toolbar = document.getElementById('live-filter-bar');
+  if (!list) return;
+
+  if (empty) empty.classList.add('hidden');
+  list.classList.remove('hidden');
+  if (toolbar && state.lines.length > 0) toolbar.classList.remove('hidden');
+
+  const nearBottom = isStageNearBottom();
+  let draft = document.getElementById('live-draft-row');
+  if (!draft) {
+    draft = document.createElement('div');
+    draft.id = 'live-draft-row';
+    draft.className = 'sub-row streaming';
+    draft.innerHTML = `
+      <div class="sub-time">即時</div>
+      <div class="sub-body">
+        <div class="sub-translated" id="live-draft-tgt"></div>
+        <div class="sub-original" id="live-draft-src"></div>
+      </div>
+    `;
+    list.appendChild(draft);
+  }
+
+  const tgtEl = document.getElementById('live-draft-tgt');
+  const srcEl = document.getElementById('live-draft-src');
+  if (tgtEl) tgtEl.innerHTML = highlightGlossary(translated || '正在即時口譯...');
+  if (srcEl) srcEl.textContent = original || '';
+
+  if (nearBottom) scrollStageToBottom();
+  syncTheaterDraftUI(original, translated);
+}
+
+function clearLiveDraftUI() {
+  const draft = document.getElementById('live-draft-row');
+  if (draft) draft.remove();
+  if (state.lines.length === 0) {
+    renderLiveStage();
+  }
+}
+
+/* ==========================================================================
    Subtitle Stage Rendering & IndexedDB Persistence
    ========================================================================== */
 async function addSubtitleLine(original, translated, sourceSec = null) {
@@ -335,6 +503,7 @@ async function addSubtitleLine(original, translated, sourceSec = null) {
     createdAt: now
   };
 
+  const nearBottom = isStageNearBottom();
   state.lines.push(line);
   state.currentSession.lineCount = state.lines.length;
   state.currentSession.updatedAt = now;
@@ -344,7 +513,7 @@ async function addSubtitleLine(original, translated, sourceSec = null) {
     await dbPut('sessions', state.currentSession);
   }
 
-  renderLiveStage(true);
+  renderLiveStage(nearBottom);
   updateStatsUI();
   syncTheaterUI();
 }
@@ -397,31 +566,51 @@ function renderSubtitleRowHtml(line, isVod = false) {
 function renderLiveStage(scrollToBottom = false) {
   const empty = document.getElementById('live-empty');
   const list = document.getElementById('live-list');
+  const toolbar = document.getElementById('live-filter-bar');
+  const existingDraft = document.getElementById('live-draft-row');
 
-  if (state.lines.length === 0) {
+  if (state.lines.length === 0 && !existingDraft) {
     empty.classList.remove('hidden');
     list.classList.add('hidden');
+    if (toolbar) toolbar.classList.add('hidden');
     return;
   }
 
   empty.classList.add('hidden');
   list.classList.remove('hidden');
-  list.innerHTML = state.lines.map(line => renderSubtitleRowHtml(line, false)).join('');
+  if (toolbar) toolbar.classList.toggle('hidden', state.lines.length === 0);
+
+  const filtered = filterSubtitleList(state.lines);
+  if (filtered.length === 0 && state.lines.length > 0 && !existingDraft) {
+    list.innerHTML = '<div class="field-hint" style="text-align:center; padding:28px 0;">沒有符合搜尋或收藏條件的字幕</div>';
+  } else {
+    list.innerHTML = filtered.map(line => renderSubtitleRowHtml(line, false)).join('');
+    if (existingDraft) {
+      list.appendChild(existingDraft);
+    }
+  }
 
   if (scrollToBottom) {
-    const wrap = document.getElementById('stage-wrapper');
-    wrap.scrollTop = wrap.scrollHeight;
+    scrollStageToBottom();
   }
 }
 
 function renderVodList() {
   const el = document.getElementById('vod-list');
+  const toolbar = document.getElementById('vod-filter-bar');
   if (!el) return;
+  if (toolbar) toolbar.classList.toggle('hidden', state.vodLines.length === 0);
+
   if (state.vodLines.length === 0) {
     el.innerHTML = '<div class="field-hint" style="text-align:center; padding:24px 0;">尚無轉錄字幕段落，請稍候或檢查音訊內容</div>';
     return;
   }
-  el.innerHTML = state.vodLines.map(item => renderSubtitleRowHtml(item, true)).join('');
+  const filtered = filterSubtitleList(state.vodLines);
+  if (filtered.length === 0) {
+    el.innerHTML = '<div class="field-hint" style="text-align:center; padding:24px 0;">沒有符合搜尋或收藏條件的字幕</div>';
+    return;
+  }
+  el.innerHTML = filtered.map(item => renderSubtitleRowHtml(item, true)).join('');
 }
 
 async function toggleStar(id, isVod = false) {
@@ -553,8 +742,10 @@ async function deleteGlossary(id) {
 
 function updateStatsUI() {
   if (!state.currentSession) return;
-  document.getElementById('stat-req-count').textContent = state.currentSession.requestCount || 0;
-  document.getElementById('stat-saved-count').textContent = state.currentSession.savedCount || 0;
+  const reqEl = document.getElementById('stat-req-count');
+  const savedEl = document.getElementById('stat-saved-count');
+  if (reqEl) reqEl.textContent = state.currentSession.requestCount || 0;
+  if (savedEl) savedEl.textContent = state.currentSession.savedCount || 0;
 }
 
 async function refreshSessionListUI() {
@@ -572,7 +763,7 @@ async function refreshSessionListUI() {
       <div class="list-item ${isCurrent ? 'active-session' : ''}" style="cursor:pointer;" onclick="selectSession('${escapeHtml(s.id)}')">
         <div style="min-width:0; flex:1;">
           <div style="font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(s.title)}</div>
-          <div class="session-meta">${modeTag}${s.lineCount || 0} 句 · 已省 ${s.savedCount || 0} 次</div>
+          <div class="session-meta">${modeTag}${s.lineCount || 0} 句 · 靜默省額 ${s.savedCount || 0} 次</div>
         </div>
         <div style="display:flex; gap:4px;" onclick="event.stopPropagation();">
           <button type="button" class="icon-btn" onclick="exportSessionById('${escapeHtml(s.id)}')" title="匯出 Markdown" aria-label="匯出場次筆記">↓</button>
@@ -626,6 +817,29 @@ function closeTheaterMode() {
   document.getElementById('theater-overlay').classList.add('hidden');
 }
 
+function syncTheaterDraftUI(original, translated) {
+  const currTgt = document.getElementById('th-curr-tgt');
+  const currSrc = document.getElementById('th-curr-src');
+  if (currTgt) currTgt.innerHTML = highlightGlossary(translated || '正在即時口譯...');
+  if (currSrc) currSrc.textContent = original || '';
+
+  const activeList = state.mode === 'vod' ? state.vodLines : state.lines;
+  if (activeList.length >= 1) {
+    const prev = activeList[activeList.length - 1];
+    const prevTgt = document.getElementById('th-prev-tgt');
+    const prevSrc = document.getElementById('th-prev-src');
+    if (prevTgt) prevTgt.innerHTML = highlightGlossary(prev.translated);
+    if (prevSrc) prevSrc.textContent = prev.original;
+  }
+
+  if (docPipWin && !docPipWin.closed) {
+    const pt = docPipWin.document.getElementById('pip-tgt');
+    const ps = docPipWin.document.getElementById('pip-src');
+    if (pt) pt.textContent = translated || '';
+    if (ps) ps.textContent = original || '';
+  }
+}
+
 function syncTheaterUI() {
   const activeList = state.mode === 'vod' ? state.vodLines : state.lines;
   const len = activeList.length;
@@ -660,10 +874,10 @@ async function openDocumentPiP() {
   }
   try {
     docPipWin = await window.documentPictureInPicture.requestWindow({ width: 440, height: 150 });
-    docPipWin.document.body.style.cssText = 'margin:0;background:#0c0d10;color:#f3f4f6;font-family:-apple-system,sans-serif;padding:16px;display:flex;flex-direction:column;justify-content:center;height:100vh;box-sizing:border-box;border:1px solid #8b5cf6;';
+    docPipWin.document.body.style.cssText = 'margin:0;background:#0b0d11;color:#f1f5f9;font-family:-apple-system,sans-serif;padding:16px;display:flex;flex-direction:column;justify-content:center;height:100vh;box-sizing:border-box;border:1px solid #14b8a6;';
     docPipWin.document.body.innerHTML = `
-      <div id="pip-tgt" style="font-size:19px;font-weight:700;line-height:1.4;">等待直播字幕…</div>
-      <div id="pip-src" style="font-size:12px;color:#9ca3af;margin-top:6px;">LiveSub 置頂字幕小窗</div>
+      <div id="pip-tgt" style="font-size:19px;font-weight:700;line-height:1.4;">等待直播字幕</div>
+      <div id="pip-src" style="font-size:13px;color:#94a3b8;margin-top:6px;">LiveSub 置頂字幕小窗</div>
     `;
     syncTheaterUI();
   } catch (e) {

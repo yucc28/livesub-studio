@@ -4,6 +4,7 @@
 const DB_NAME = 'LiveSubDB';
 const DB_VERSION = 1;
 const BYOK_STORAGE_KEY = 'livesub_byok_key';
+const BACKEND_URL_STORAGE_KEY = 'livesub_backend_url';
 const PREFS_STORAGE_KEY = 'livesub_v3_prefs';
 
 let db = null;
@@ -157,6 +158,25 @@ function setStoredApiKey(val) {
 function clearStoredApiKey() {
   try {
     localStorage.removeItem(BYOK_STORAGE_KEY);
+  } catch (e) {}
+}
+
+function getStoredBackendUrl() {
+  try {
+    return (localStorage.getItem(BACKEND_URL_STORAGE_KEY) || '').trim().replace(/\/+$/, '');
+  } catch (e) {
+    return '';
+  }
+}
+
+function setStoredBackendUrl(val) {
+  try {
+    const clean = String(val || '').trim().replace(/\/+$/, '');
+    if (clean) {
+      localStorage.setItem(BACKEND_URL_STORAGE_KEY, clean);
+    } else {
+      localStorage.removeItem(BACKEND_URL_STORAGE_KEY);
+    }
   } catch (e) {}
 }
 

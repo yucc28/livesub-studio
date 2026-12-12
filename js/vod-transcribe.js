@@ -1,7 +1,7 @@
 /* ==========================================================================
-   LiveSub Studio v3.0 - VOD Audio Decode, 10s VAD Slice & WAV Pipeline
+   LiveSub Studio v4.0 - VOD Vocal-VAD Segmentation & 2-Worker Queue
    ========================================================================== */
-const VOD_CHUNK_SEC = 10;
+const VOD_CONCURRENCY = 2;
 
 let currentVodFile = null;
 let currentVodObjectUrl = null;
@@ -13,20 +13,20 @@ let pausedVodState = null;
 
 function setupVodDragDrop() {
   const dz = document.getElementById('vod-dropzone');
-  if (!dz) return;
-
-  dz.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    dz.classList.add('dragover');
-  });
-  dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
-  dz.addEventListener('drop', (e) => {
-    e.preventDefault();
-    dz.classList.remove('dragover');
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      handleVodFile(e.dataTransfer.files[0]);
-    }
-  });
+  if (dz) {
+    dz.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dz.classList.add('dragover');
+    });
+    dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+    dz.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dz.classList.remove('dragover');
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+        handleVodFile(e.dataTransfer.files[0]);
+      }
+    });
+  }
 
   const audio = document.getElementById('vod-audio');
   if (audio) {
@@ -35,11 +35,29 @@ function setupVodDragDrop() {
       document.getElementById('vod-curr-time').textContent = fmtSec(audio.currentTime);
       document.getElementById('vod-dur-time').textContent = fmtSec(audio.duration);
       document.getElementById('vod-seek').value = Math.round((audio.currentTime / audio.duration) * 100);
+      highlightActiveVodRow(audio.currentTime);
     });
     audio.addEventListener('play', () => updateVodPlayIcon(true));
     audio.addEventListener('pause', () => updateVodPlayIcon(false));
     audio.addEventListener('ended', () => updateVodPlayIcon(false));
   }
+}
+
+function highlightActiveVodRow(currentSec) {
+  if (!Array.isArray(state.vodLines) || state.vodLines.length === 0) return;
+  let activeId = null;
+  for (let i = 0; i < state.vodLines.length; i++) {
+    const line = state.vodLines[i];
+    const start = Number(line.sourceSec) || 0;
+    const end = line.endSec != null ? Number(line.endSec) : start + 8;
+    if (currentSec >= start && currentSec < end) {
+      activeId = line.id;
+      break;
+    }
+  }
+  document.querySelectorAll('#vod-list .sub-row').forEach((row) => {
+    row.classList.toggle('playing', Boolean(activeId && row.id === 'row-' + activeId));
+  });
 }
 
 function updateVodPlayIcon(isPlaying) {
@@ -60,36 +78,6 @@ function updateVodTranscribeBar({ pct = 0, status = '', showCancel = false, show
   document.getElementById('vod-transcribe-status').textContent = status;
   document.getElementById('vod-cancel-btn').classList.toggle('hidden', !showCancel);
   document.getElementById('vod-rerun-btn').classList.toggle('hidden', !showRerun);
-}
-
-function computeSlicePeakPct(audioBuffer, startSec, endSec) {
-  const sr = audioBuffer.sampleRate;
-  const startIdx = Math.max(0, Math.floor(startSec * sr));
-  const endIdx = Math.min(audioBuffer.length, Math.ceil(endSec * sr));
-  const totalSamples = endIdx - startIdx;
-  if (totalSamples <= 0) return 0;
-
-  const numChannels = audioBuffer.numberOfChannels;
-  const windowSamples = Math.max(1, Math.floor(sr * 0.05));
-  let maxPct = 0;
-
-  for (let offset = startIdx; offset < endIdx; offset += windowSamples) {
-    const winEnd = Math.min(endIdx, offset + windowSamples);
-    const count = winEnd - offset;
-    let sumSq = 0;
-    for (let ch = 0; ch < numChannels; ch++) {
-      const data = audioBuffer.getChannelData(ch);
-      for (let i = offset; i < winEnd; i++) {
-        const s = data[i];
-        sumSq += s * s;
-      }
-    }
-    const rms = Math.sqrt(sumSq / (count * numChannels));
-    const pct = Math.min(100, Math.round(rms * 260));
-    if (pct > maxPct) maxPct = pct;
-  }
-
-  return maxPct;
 }
 
 function writeAsciiToView(view, offset, str) {
@@ -129,7 +117,7 @@ function encodeAudioBufferTo16kWav(monoBuffer) {
 }
 
 async function sliceAudioTo16kWavBuffer(audioBuffer, startSec, endSec) {
-  const sliceDur = Math.max(0.05, endSec - startSec);
+  const sliceDur = Math.max(0.1, endSec - startSec);
   const targetRate = 16000;
   const frameCount = Math.max(1, Math.ceil(sliceDur * targetRate));
   const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
@@ -197,7 +185,7 @@ async function handleVodFile(file) {
 
   updateVodTranscribeBar({
     pct: 0,
-    status: `正在解碼音訊檔案：${file.name}…`,
+    status: `正在解碼音訊並分析人聲片段：${file.name}`,
     showCancel: false,
     showRerun: false
   });
@@ -214,7 +202,7 @@ async function handleVodFile(file) {
     renderVodList();
     updateVodTranscribeBar({
       pct: 0,
-      status: '音訊解碼失敗，請確認檔案格式為有效音訊或影片',
+      status: '音訊解碼失敗，請確認檔案包含有效音軌',
       showCancel: false,
       showRerun: false
     });
@@ -222,18 +210,22 @@ async function handleVodFile(file) {
     return;
   }
 
-  const apiKey = getStoredApiKey();
-  if (apiKey.length <= 10) {
+  if (typeof refreshCloudBackendStatus === 'function' && state.cloudStatus !== 'ready') {
+    await refreshCloudBackendStatus();
+  }
+
+  const canRun = state.cloudStatus === 'ready' || (typeof getStoredApiKey === 'function' && getStoredApiKey().length > 10);
+  if (!canRun) {
     state.isVodDemo = true;
     state.vodLines = getVodDemoCopy();
     renderVodList();
     updateVodTranscribeBar({
       pct: 0,
-      status: '未填入 Gemini API Key：目前顯示範例時間軸（填入 Key 後點「重新轉錄」即可轉錄此音檔）',
+      status: '尚未連接雲端服務：目前顯示範例時間軸（連接 Worker 或設定備援金鑰後點「重新轉錄」即可啟動）',
       showCancel: false,
       showRerun: true
     });
-    showToast(`已載入 ${file.name}（${fmtSec(state.vodDuration)}）；填入 API Key 可啟動真實轉錄`, 'amber');
+    showToast(`已載入 ${file.name}（${fmtSec(state.vodDuration)}）；請連接雲端服務或填入備援金鑰`, 'amber');
     return;
   }
 
@@ -269,7 +261,7 @@ function loadVodDemo() {
   document.getElementById('vod-workspace').classList.remove('hidden');
   updateVodTranscribeBar({
     pct: 100,
-    status: '範例時間軸預覽（未發送 API 請求）；上傳真實音檔並填入 API Key 可啟動切片轉錄',
+    status: '範例時間軸預覽：上傳真實音訊或影片即可透過人聲斷句自動轉錄',
     showCancel: false,
     showRerun: false
   });
@@ -295,14 +287,34 @@ function resetVodStage() {
   document.getElementById('vod-upload-wrap').classList.remove('hidden');
 }
 
-async function startVodTranscription({ resetSession = true, startIndex = 0, skippedInit = 0 } = {}) {
-  const apiKey = getStoredApiKey();
+function buildVodSpeechPlan(audioBuffer) {
+  if (window.LiveSubVAD && typeof window.LiveSubVAD.segmentAudioBufferByVad === 'function') {
+    return window.LiveSubVAD.segmentAudioBufferByVad(audioBuffer, {
+      thresholdPct: state.prefs.vadThreshold,
+      minChunkSec: 5,
+      targetMaxSec: 14,
+      hardMaxSec: 18,
+      silenceGapSec: 0.42,
+      padSec: 0.2
+    });
+  }
+  const dur = audioBuffer.duration;
+  const segments = [];
+  for (let s = 0; s < dur; s += 10) {
+    segments.push({ startSec: s, endSec: Math.min(dur, s + 10) });
+  }
+  return { segments, skippedSilenceSec: 0, skippedSegments: 0 };
+}
+
+async function startVodTranscription({ resetSession = true, plan = null, startIndex = 0 } = {}) {
   if (!currentVodAudioBuffer) {
     showToast('請先上傳有效音檔後再啟動轉錄', 'amber');
     return;
   }
-  if (apiKey.length <= 10) {
-    showToast('請先於設定面板填入有效 Gemini API Key', 'amber');
+
+  const canRun = state.cloudStatus === 'ready' || (typeof getStoredApiKey === 'function' && getStoredApiKey().length > 10);
+  if (!canRun) {
+    showToast('尚未連接雲端服務，請於設定面板確認後端網址或備援金鑰', 'amber');
     openDrawer('settings');
     return;
   }
@@ -323,155 +335,173 @@ async function startVodTranscription({ resetSession = true, startIndex = 0, skip
     });
   }
 
-  await runVodQueueFromIndex(startIndex, skippedInit, apiKey);
+  const speechPlan = plan || buildVodSpeechPlan(currentVodAudioBuffer);
+  if (!speechPlan.segments || speechPlan.segments.length === 0) {
+    updateVodTranscribeBar({
+      pct: 100,
+      status: '未偵測到清晰人聲說話段落（可嘗試調低人聲靈敏度門檻後重試）',
+      showCancel: false,
+      showRerun: true
+    });
+    showToast('未偵測到人聲片段，已跳過請求', 'amber');
+    return;
+  }
+
+  if (resetSession && state.currentSession && speechPlan.skippedSegments > 0) {
+    state.currentSession.savedCount = (state.currentSession.savedCount || 0) + speechPlan.skippedSegments;
+    await persistSessionMeta();
+    updateStatsUI();
+  }
+
+  await runVodQueue(speechPlan, startIndex);
 }
 
-async function runVodQueueFromIndex(startIndex, skippedInit, apiKey) {
+async function runVodQueue(speechPlan, startIndex = 0) {
   const audioBuffer = currentVodAudioBuffer;
   const duration = audioBuffer.duration;
-  const totalChunks = Math.max(1, Math.ceil(duration / VOD_CHUNK_SEC));
-  let skippedChunks = skippedInit;
-  let processedChunks = startIndex;
+  const segments = speechPlan.segments;
+  const totalChunks = segments.length;
+  const skippedSec = Math.round(speechPlan.skippedSilenceSec || 0);
+
+  let nextIdx = startIndex;
+  let completedCount = startIndex;
+  let breakerPaused = false;
 
   vodTranscribing = true;
   vodAbortFlag = false;
   vodAbortController = new AbortController();
   pausedVodState = null;
-  setStatusPill('live', '回放轉錄中');
+  setStatusPill('live', '回放平行轉錄中');
 
   updateVodTranscribeBar({
     pct: Math.round((startIndex / totalChunks) * 100),
-    status: `準備轉錄：共 ${totalChunks} 段（${fmtSec(duration)}）…`,
+    status: `人聲分段完成：共 ${totalChunks} 段人聲（已略過 ${skippedSec} 秒靜默與純音樂），啟動 ${VOD_CONCURRENCY} 路平行轉錄`,
     showCancel: true,
     showRerun: false
   });
 
-  try {
-    for (let i = startIndex; i < totalChunks; i++) {
-      if (vodAbortFlag) break;
+  const workerLoop = async () => {
+    while (!vodAbortFlag) {
+      const idx = nextIdx;
+      if (idx >= totalChunks) break;
+      nextIdx++;
 
-      const startSec = i * VOD_CHUNK_SEC;
-      const endSec = Math.min(duration, startSec + VOD_CHUNK_SEC);
-      const pctDone = Math.round(((i + 1) / totalChunks) * 100);
-
-      const peakPct = computeSlicePeakPct(audioBuffer, startSec, endSec);
-      if (peakPct < state.prefs.vadThreshold) {
-        skippedChunks++;
-        processedChunks = i + 1;
-        if (state.currentSession) {
-          state.currentSession.savedCount = (state.currentSession.savedCount || 0) + 1;
-          await persistSessionMeta();
-          updateStatsUI();
+      const seg = segments[idx];
+      const cap = typeof getEffectiveRequestCap === 'function' ? getEffectiveRequestCap() : Infinity;
+      if (cap !== Infinity && state.currentSession && state.currentSession.requestCount >= cap) {
+        if (!pausedVodState) {
+          pausedVodState = { plan: speechPlan, nextIndex: idx };
+          breakerPaused = true;
+          vodAbortFlag = true;
+          triggerCircuitBreaker(`已達單場請求上限 (${cap} 次)`);
         }
-        updateVodTranscribeBar({
-          pct: pctDone,
-          status: `轉錄中：已完成 ${i + 1} / ${totalChunks} 段（${fmtSec(endSec)} / ${fmtSec(duration)}）· 靜默跳過 ${skippedChunks} 段`,
-          showCancel: true,
-          showRerun: false
-        });
-        continue;
-      }
-
-      const cap = getEffectiveRequestCap();
-      if (state.currentSession && state.currentSession.requestCount >= cap) {
-        pausedVodState = { nextIndex: i, totalChunks, skippedChunks };
-        updateVodTranscribeBar({
-          pct: Math.round((i / totalChunks) * 100),
-          status: `已達單場請求上限 (${cap} 次)，暫停於第 ${i + 1} / ${totalChunks} 段（點「恢復翻譯」可續跑）`,
-          showCancel: false,
-          showRerun: true
-        });
-        triggerCircuitBreaker(`已達單場請求上限 (${cap} 次)`);
         return;
       }
 
-      updateVodTranscribeBar({
-        pct: Math.round((i / totalChunks) * 100),
-        status: `轉錄中：正在送出第 ${i + 1} / ${totalChunks} 段（${fmtSec(startSec)} - ${fmtSec(endSec)}）· 靜默跳過 ${skippedChunks} 段`,
-        showCancel: true,
-        showRerun: false
-      });
-
-      const wavBuf = await sliceAudioTo16kWavBuffer(audioBuffer, startSec, endSec);
+      const sliceDur = Math.max(0.4, seg.endSec - seg.startSec);
+      const wavBuf = await sliceAudioTo16kWavBuffer(audioBuffer, seg.startSec, seg.endSec);
       const base64Audio = arrayBufferToBase64(wavBuf);
 
       let result = null;
       for (let attempt = 0; attempt < 2; attempt++) {
-        if (vodAbortFlag) break;
+        if (vodAbortFlag) return;
         if (state.currentSession) {
           state.currentSession.requestCount = (state.currentSession.requestCount || 0) + 1;
           await persistSessionMeta();
           updateStatsUI();
         }
 
-        result = await requestGeminiSubtitle({
+        const contextSlice = state.vodLines
+          .filter(l => Number(l.sourceSec) < seg.startSec)
+          .slice(-3);
+
+        result = await requestVodSegmentSubtitle({
           base64Audio,
           mimeType: 'audio/wav',
-          apiKey: getStoredApiKey() || apiKey,
-          model: state.prefs.model,
+          durationSec: sliceDur,
           lang: state.lang,
           glossary: state.glossary,
-          prevLines: state.vodLines,
+          prevLines: contextSlice,
+          model: state.prefs.model,
           signal: vodAbortController.signal
         });
 
-        if (result.rateLimited) {
-          showToast('觸發 API 頻率限制 (429)，已自動退避 15 秒後重試該片段', 'amber');
-          updateVodTranscribeBar({
-            pct: Math.round((i / totalChunks) * 100),
-            status: `遇到 429 頻率限制，退避 15 秒後重試第 ${i + 1} / ${totalChunks} 段…`,
-            showCancel: true,
-            showRerun: false
-          });
-          const okToContinue = await sleepInterruptible(result.backoffMs || 15000);
-          if (!okToContinue) break;
+        if (result && result.rateLimited) {
+          showToast('遇到 API 頻率限制 (429)，已自動退避 12 秒重試', 'amber');
+          const ok = await sleepInterruptible(result.backoffMs || 12000);
+          if (!ok) return;
           continue;
         }
         break;
       }
 
-      if (vodAbortFlag) break;
+      if (vodAbortFlag) return;
 
-      if (result && result.ok && (result.original || result.translated)) {
-        const line = {
-          id: 'line_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-          sessionId: state.currentSession ? state.currentSession.id : 'vod_temp',
-          timestamp: fmtSec(startSec),
-          sourceSec: startSec,
-          endSec,
-          original: result.original || '（人聲片段）',
-          translated: result.translated || result.original,
-          starred: false,
-          mode: 'vod',
-          createdAt: Date.now()
-        };
-        state.vodLines.push(line);
+      if (result && result.ok && Array.isArray(result.segments) && result.segments.length > 0) {
+        for (let k = 0; k < result.segments.length; k++) {
+          const sub = result.segments[k];
+          const absStart = Math.min(duration, Math.max(0, seg.startSec + (Number(sub.offsetSec) || 0)));
+          const absEnd = Math.min(duration, Math.max(absStart + 0.4, seg.startSec + (Number(sub.endOffsetSec) || sliceDur)));
+          const line = {
+            id: `line_${Date.now()}_${idx}_${k}_${Math.random().toString(36).slice(2, 5)}`,
+            sessionId: state.currentSession ? state.currentSession.id : 'vod_temp',
+            timestamp: fmtSec(absStart),
+            sourceSec: Number(absStart.toFixed(2)),
+            endSec: Number(absEnd.toFixed(2)),
+            original: sub.original,
+            translated: sub.translated,
+            starred: false,
+            mode: 'vod',
+            createdAt: Date.now() + k
+          };
+          state.vodLines.push(line);
+          if (db) await dbPut('lines', line);
+        }
+
+        state.vodLines.sort((a, b) => (Number(a.sourceSec) || 0) - (Number(b.sourceSec) || 0));
         if (state.currentSession) {
           state.currentSession.lineCount = state.vodLines.length;
           state.currentSession.updatedAt = Date.now();
-          if (db) {
-            await dbPut('lines', line);
-            await dbPut('sessions', state.currentSession);
-          }
+          if (db) await dbPut('sessions', state.currentSession);
           updateStatsUI();
           await refreshSessionListUI();
         }
         renderVodList();
       }
 
-      processedChunks = i + 1;
+      completedCount++;
+      const pctDone = Math.round((completedCount / totalChunks) * 100);
       updateVodTranscribeBar({
         pct: pctDone,
-        status: `轉錄中：已完成 ${i + 1} / ${totalChunks} 段（${fmtSec(endSec)} / ${fmtSec(duration)}）· 靜默跳過 ${skippedChunks} 段`,
+        status: `平行轉錄中：完成 ${completedCount} / ${totalChunks} 段人聲（已略過 ${skippedSec} 秒靜默）`,
         showCancel: true,
         showRerun: false
       });
     }
+  };
+
+  try {
+    const workers = [];
+    const workerCount = Math.min(VOD_CONCURRENCY, totalChunks - startIndex);
+    for (let w = 0; w < workerCount; w++) {
+      workers.push(workerLoop());
+    }
+    await Promise.all(workers);
+
+    if (breakerPaused && pausedVodState) {
+      updateVodTranscribeBar({
+        pct: Math.round((completedCount / totalChunks) * 100),
+        status: `已達單場請求上限，暫停於第 ${pausedVodState.nextIndex + 1} / ${totalChunks} 段`,
+        showCancel: false,
+        showRerun: true
+      });
+      return;
+    }
 
     if (vodAbortFlag) {
       updateVodTranscribeBar({
-        pct: Math.round((processedChunks / totalChunks) * 100),
-        status: `已取消轉錄：保留已產出之 ${state.vodLines.length} 句字幕（靜默跳過 ${skippedChunks} 段）`,
+        pct: Math.round((completedCount / totalChunks) * 100),
+        status: `已取消轉錄：保留已產出之 ${state.vodLines.length} 句字幕`,
         showCancel: false,
         showRerun: true
       });
@@ -479,17 +509,17 @@ async function runVodQueueFromIndex(startIndex, skippedInit, apiKey) {
     } else {
       updateVodTranscribeBar({
         pct: 100,
-        status: `轉錄完成：共 ${totalChunks} 段（${fmtSec(duration)}），產出 ${state.vodLines.length} 句字幕，靜默跳過 ${skippedChunks} 段`,
+        status: `轉錄完成：${fmtSec(duration)} 音檔共產出 ${state.vodLines.length} 句字幕（VAD 略過 ${skippedSec} 秒靜默）`,
         showCancel: false,
         showRerun: true
       });
       if (!state.breakerTripped) setStatusPill('', '待命');
-      showToast('VOD 音檔切片轉錄完成');
+      showToast('VOD 人聲斷句轉錄完成');
     }
   } catch (err) {
     if (err && err.name === 'AbortError') {
       updateVodTranscribeBar({
-        pct: Math.round((processedChunks / totalChunks) * 100),
+        pct: Math.round((completedCount / totalChunks) * 100),
         status: `已取消轉錄：保留已產出之 ${state.vodLines.length} 句字幕`,
         showCancel: false,
         showRerun: true
@@ -497,12 +527,12 @@ async function runVodQueueFromIndex(startIndex, skippedInit, apiKey) {
     } else {
       console.error('VOD 轉錄失敗:', err);
       updateVodTranscribeBar({
-        pct: Math.round((processedChunks / totalChunks) * 100),
+        pct: Math.round((completedCount / totalChunks) * 100),
         status: `轉錄中斷：${err.message || '發生未知錯誤'}`,
         showCancel: false,
         showRerun: true
       });
-      showToast('VOD 轉錄異常：' + (err.message || '請檢查金鑰與網路狀態'), 'amber');
+      showToast('VOD 轉錄異常：' + (err.message || '請檢查網路連線'), 'amber');
     }
     if (!state.breakerTripped) setStatusPill('', '待命');
   } finally {
@@ -517,7 +547,7 @@ function cancelVodTranscription(notify = true) {
   if (vodAbortController) {
     try { vodAbortController.abort(); } catch (e) {}
   }
-  if (notify) showToast('已停止後續切片轉錄，並保留已產出字幕', 'amber');
+  if (notify) showToast('已停止後續轉錄，並保留已產出字幕', 'amber');
 }
 
 async function rerunVodTranscription() {
@@ -545,15 +575,10 @@ function hasPausedVodTranscription() {
 
 async function resumeVodFromBreaker() {
   if (!hasPausedVodTranscription()) return;
-  const { nextIndex, skippedChunks } = pausedVodState;
+  const { plan, nextIndex } = pausedVodState;
   pausedVodState = null;
-  const apiKey = getStoredApiKey();
-  if (apiKey.length <= 10) {
-    showToast('缺少有效 Gemini API Key，無法續跑', 'amber');
-    return;
-  }
   showToast(`從第 ${nextIndex + 1} 段繼續 VOD 轉錄`);
-  await runVodQueueFromIndex(nextIndex, skippedChunks, apiKey);
+  await runVodQueue(plan, nextIndex);
 }
 
 function toggleVodPlay() {

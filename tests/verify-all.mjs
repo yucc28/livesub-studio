@@ -1,0 +1,230 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import '../js/vad-processor.js';
+import worker, {
+  buildLiveSetupConfig,
+  sanitizeSetupPayload,
+  parseVodSegmentsJson
+} from '../worker/src/index.js';
+
+const VAD = globalThis.LiveSubVAD;
+
+function makeSineBuffer(freqHz, amp, durationSec, sampleRate = 16000) {
+  const len = Math.floor(durationSec * sampleRate);
+  const out = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = amp * Math.sin((2 * Math.PI * freqHz * i) / sampleRate);
+  }
+  return out;
+}
+
+function makeSpeechLikeBuffer(amp, durationSec, sampleRate = 16000) {
+  const len = Math.floor(durationSec * sampleRate);
+  const out = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    const t = i / sampleRate;
+    const mod = 0.5 + 0.5 * Math.sin(2 * Math.PI * 3.5 * t);
+    out[i] = amp * mod * (0.6 * Math.sin(2 * Math.PI * 520 * t) + 0.4 * Math.sin(2 * Math.PI * 1350 * t));
+  }
+  return out;
+}
+
+test('Vocal-Band VAD rejects pure silence and sub-bass / high-frequency hiss', () => {
+  const vadState = VAD.createVocalVadState({ sampleRate: 16000, thresholdPct: 18 });
+
+  const silence = new Float32Array(512);
+  const silRes = VAD.analyzePcmFrame(vadState, silence);
+  assert.equal(silRes.isSpeech, false);
+  assert.equal(silRes.vocalPct, 0);
+
+  // 65 Hz loud bass rumble (high total RMS, very low vocal-band ratio)
+  const bass = makeSineBuffer(65, 0.35, 0.4);
+  let bassDetected = false;
+  for (let off = 0; off + 512 <= bass.length; off += 512) {
+    const r = VAD.analyzePcmFrame(vadState, bass.subarray(off, off + 512));
+    if (r.isSpeech) bassDetected = true;
+  }
+  assert.equal(bassDetected, false, '65 Hz sub-bass should be filtered out');
+
+  // 6500 Hz high-frequency hiss
+  const hiss = makeSineBuffer(6500, 0.3, 0.4);
+  let hissDetected = false;
+  for (let off = 0; off + 512 <= hiss.length; off += 512) {
+    const r = VAD.analyzePcmFrame(vadState, hiss.subarray(off, off + 512));
+    if (r.isSpeech) hissDetected = true;
+  }
+  assert.equal(hissDetected, false, '6500 Hz hiss should be filtered out');
+});
+
+test('Vocal-Band VAD detects speech-formant modulated audio', () => {
+  const vadState = VAD.createVocalVadState({ sampleRate: 16000, thresholdPct: 18 });
+  const speech = makeSpeechLikeBuffer(0.28, 0.5);
+  let speechFrames = 0;
+  for (let off = 0; off + 512 <= speech.length; off += 512) {
+    const r = VAD.analyzePcmFrame(vadState, speech.subarray(off, off + 512));
+    if (r.isSpeech) speechFrames++;
+  }
+  assert.ok(speechFrames >= 5, `Expected vocal speech frames, got ${speechFrames}`);
+});
+
+test('VOD VAD segmenter skips silence and splits at natural pauses', () => {
+  const sr = 16000;
+  const totalSec = 34;
+  const data = new Float32Array(totalSec * sr);
+
+  // Speech block 1: 2s - 9s
+  const sp1 = makeSpeechLikeBuffer(0.26, 7, sr);
+  data.set(sp1, 2 * sr);
+
+  // Silence/bass-only gap: 9s - 20s
+  const bassGap = makeSineBuffer(60, 0.25, 11, sr);
+  data.set(bassGap, 9 * sr);
+
+  // Speech block 2: 20s - 29s
+  const sp2 = makeSpeechLikeBuffer(0.26, 9, sr);
+  data.set(sp2, 20 * sr);
+
+  const mockBuffer = {
+    sampleRate: sr,
+    length: data.length,
+    numberOfChannels: 1,
+    duration: totalSec,
+    getChannelData: () => data
+  };
+
+  const plan = VAD.segmentAudioBufferByVad(mockBuffer, {
+    thresholdPct: 18,
+    minChunkSec: 4,
+    targetMaxSec: 14,
+    hardMaxSec: 18,
+    silenceGapSec: 0.42
+  });
+
+  assert.equal(plan.segments.length, 2);
+  assert.ok(plan.segments[0].startSec >= 1.5 && plan.segments[0].endSec <= 9.6);
+  assert.ok(plan.segments[1].startSec >= 19.5 && plan.segments[1].endSec <= 29.6);
+  assert.ok(plan.skippedSilenceSec >= 15, `Expected skipped silence >= 15s, got ${plan.skippedSilenceSec}`);
+});
+
+test('Worker buildLiveSetupConfig & sanitizeSetupPayload protect tools and model prefix', () => {
+  const setup = buildLiveSetupConfig({
+    lang: 'AUTO',
+    customVocabulary: ['백현', '伯賢', '백현', ''],
+    liveModel: 'gemini-transcribe-live-1'
+  });
+  assert.equal(setup.model, 'models/gemini-transcribe-live-1');
+  assert.deepEqual(setup.inputAudioTranscription.languageCodes, []);
+  assert.deepEqual(setup.inputAudioTranscription.customVocabulary, ['백현', '伯賢']);
+
+  const malicious = JSON.stringify({
+    setup: {
+      model: 'models/evil-model',
+      tools: [{ codeExecution: {} }],
+      toolConfig: { mode: 'ANY' }
+    }
+  });
+  const sanitized = JSON.parse(sanitizeSetupPayload(malicious, 'gemini-transcribe-live-1'));
+  assert.equal(sanitized.setup.tools, undefined);
+  assert.equal(sanitized.setup.toolConfig, undefined);
+  assert.equal(sanitized.setup.model, 'models/gemini-transcribe-live-1');
+});
+
+test('Worker /api/health, /api/live-token, /api/translate-stream, and /api/vod-chunk work end-to-end with mocked upstream', async () => {
+  const originalFetch = globalThis.fetch;
+  const mockEnv = {
+    GEMINI_API_KEY: 'test-mock-key',
+    GEMINI_LIVE_MODEL: 'gemini-transcribe-live-1',
+    GEMINI_TRANSLATE_MODEL: 'gemini-2.5-flash',
+    ALLOWED_ORIGINS: '*'
+  };
+
+  try {
+    // 1. /api/health
+    const healthRes = await worker.fetch(new Request('http://localhost/api/health'), mockEnv, {});
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.cloudReady, true);
+    assert.equal(healthJson.liveModel, 'gemini-transcribe-live-1');
+
+    // 2. /api/live-token (mocking auth_tokens success)
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/auth_tokens')) {
+        const body = JSON.parse(init.body);
+        assert.equal(body.uses, 1);
+        assert.equal(body.bidiGenerateContentSetup.model, 'models/gemini-transcribe-live-1');
+        return new Response(JSON.stringify({ name: 'auth_tokens/mock-ephemeral-123' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      if (String(url).includes(':streamGenerateContent')) {
+        const sse = [
+          'data: {"candidates":[{"content":{"parts":[{"text":"愛麗們"}]}}]}\n\n',
+          'data: {"candidates":[{"content":{"parts":[{"text":"晚安！"}]}}]}\n\n'
+        ].join('');
+        return new Response(sse, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' }
+        });
+      }
+      if (String(url).includes(':generateContent')) {
+        return new Response(JSON.stringify({
+          candidates: [{
+            content: {
+              parts: [{
+                text: JSON.stringify({
+                  segments: [
+                    { offsetSec: 0.2, endOffsetSec: 3.1, original: '에리들 안녕', translated: '愛麗們安妞' }
+                  ]
+                })
+              }]
+            }
+          }]
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error('Unexpected fetch url: ' + url);
+    };
+
+    const tokRes = await worker.fetch(new Request('http://localhost/api/live-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lang: 'KO', customVocabulary: ['백현'] })
+    }), mockEnv, {});
+    const tokJson = await tokRes.json();
+    assert.equal(tokRes.status, 200);
+    assert.equal(tokJson.mode, 'ephemeral');
+    assert.ok(tokJson.wsUrl.includes('BidiGenerateContentConstrained'));
+    assert.ok(tokJson.wsUrl.includes('mock-ephemeral-123'));
+
+    // 3. /api/translate-stream
+    const trRes = await worker.fetch(new Request('http://localhost/api/translate-stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '에리들 잘 자요!', lang: 'KO', glossary: [] })
+    }), mockEnv, {});
+    assert.equal(trRes.status, 200);
+    const trBody = await trRes.text();
+    assert.ok(trBody.includes('"delta":"愛麗們"'));
+    assert.ok(trBody.includes('"done":true,"translated":"愛麗們晚安！"'));
+
+    // 4. /api/vod-chunk
+    const vodRes = await worker.fetch(new Request('http://localhost/api/vod-chunk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ base64Audio: 'UklGRg==', mimeType: 'audio/wav', durationSec: 6, lang: 'KO' })
+    }), mockEnv, {});
+    const vodJson = await vodRes.json();
+    assert.equal(vodRes.status, 200);
+    assert.equal(vodJson.segments.length, 1);
+    assert.equal(vodJson.segments[0].translated, '愛麗們安妞');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('parseVodSegmentsJson handles markdown fences and bounds timestamps cleanly', () => {
+  const parsed = parseVodSegmentsJson('```json\n{"segments":[{"offsetSec":-2,"endOffsetSec":50,"original":"hello","translated":"哈囉"}]}\n```', 12);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].offsetSec, 0);
+  assert.equal(parsed[0].endOffsetSec, 12);
+});
