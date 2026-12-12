@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  l2-static-and-security-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check JavaScript syntax
+        run: |
+          node --check data/default-glossary.js
+          node --check js/db.js
+          node --check js/gemini-client.js
+          node --check js/audio-live.js
+          node --check js/vod-transcribe.js
+          node --check js/app.js
+
+      - name: Validate L2 structure, zero external CDN, and secret/PII guardrails
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          required_files = [
+              ".gitignore",
+              "README.md",
+              "index.html",
+              "css/style.css",
+              "data/default-glossary.js",
+              "js/db.js",
+              "js/gemini-client.js",
+              "js/audio-live.js",
+              "js/vod-transcribe.js",
+              "js/app.js",
+              ".github/workflows/ci.yml",
+          ]
+          missing = [f for f in required_files if not pathlib.Path(f).is_file()]
+          if missing:
+              print("ERROR: missing required L2 files:", missing)
+              sys.exit(1)
+
+          bad_files = [
+              f for f in tracked
+              if f.endswith((".db", ".db-wal", ".db-shm"))
+              or ".local." in pathlib.Path(f).name
+              or pathlib.Path(f).name == ".env"
+              or pathlib.Path(f).name.startswith(".env.")
+          ]
+          if bad_files:
+              print("ERROR: forbidden files tracked:", bad_files)
+              sys.exit(1)
+
+          index_text = pathlib.Path("index.html").read_text(encoding="utf-8")
+          if "window.ASSET_VERSION" not in index_text:
+              print("ERROR: index.html missing window.ASSET_VERSION")
+              sys.exit(1)
+
+          css_text = pathlib.Path("css/style.css").read_text(encoding="utf-8")
+          if not css_text.lstrip("\ufeff").startswith("* { box-sizing: border-box; margin: 0; padding: 0; }"):
+              print("ERROR: css/style.css must begin with global box-sizing/margin/padding reset")
+              sys.exit(1)
+
+          url_re = re.compile(r"https?://[^\s'\"`<>)]+")
+          allowed_urls = (
+              "https://generativelanguage.googleapis.com/v1beta/models/",
+              "http://www.w3.org/2000/svg",
+          )
+          cdn_hits = []
+          for f in tracked:
+              p = pathlib.Path(f)
+              if p.suffix.lower() not in {".html", ".css", ".js"} or not p.is_file():
+                  continue
+              txt = p.read_text(encoding="utf-8")
+              for u in url_re.findall(txt):
+                  if not any(u.startswith(prefix) for prefix in allowed_urls):
+                      cdn_hits.append((f, u))
+          if cdn_hits:
+              print("ERROR: unexpected external URLs in code:", cdn_hits)
+              sys.exit(1)
+
+          email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+          phone_re = re.compile(r"(?:09\d{2}[-\s]?\d{3}[-\s]?\d{3}|09\d{8})")
+          secret_re = re.compile(
+              "(?:" + "AI" + "za[0-9A-Za-z\\-_]{35}|"
+              + "sk" + "-[0-9A-Za-z]{20,}|"
+              + "gh" + "p_[0-9A-Za-z]{20,}|"
+              + "github_" + "pat_[0-9A-Za-z_]{20,}|"
+              + "-----BEGIN [A-Z ]*PRI" + "VATE KEY-----)"
+          )
+
+          pii_hits = []
+          for f in tracked:
+              p = pathlib.Path(f)
+              if not p.is_file():
+                  continue
+              txt = p.read_text(encoding="utf-8")
+              if f == ".github/workflows/ci.yml":
+                  continue
+              for em in email_re.findall(txt):
+                  if "***" not in em and not em.endswith("example.com") and any(d in em.lower() for d in ("gmail.com", "yahoo.", "hotmail.", "outlook.", "cty09")):
+                      pii_hits.append((f, "UNMASKED_EMAIL"))
+              if phone_re.search(txt):
+                  pii_hits.append((f, "UNMASKED_PHONE"))
+              for km in secret_re.findall(txt):
+                  if "REDACTED" not in km:
+                      pii_hits.append((f, "SECRET_PATTERN"))
+
+          if pii_hits:
+              print("ERROR: unmasked PII or secret patterns detected:", pii_hits)
+              sys.exit(1)
+
+          print(f"L2 static & security CI passed ({len(tracked)} tracked files)")
+          PY
