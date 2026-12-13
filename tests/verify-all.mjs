@@ -376,7 +376,7 @@ test('Worker /api/live-token prefers v1alpha first and client thinkingConfig 400
   }
 });
 
-test('Worker /api/translate-stream defaults to gemini-3.8-flash, falls back to gemma-3-27b-it on 429/400/404, skips cooled-down models, and strips thought parts', async () => {
+test('Worker /api/translate-stream defaults to gemini-3.5-flash-lite, falls back to gemini-3.1-flash-lite on 429, skips cooled-down models, and strips thought parts', async () => {
   const originalFetch = globalThis.fetch;
   const workerMod = await import('../worker/src/index.js');
   if (typeof workerMod.resetModelCooldowns === 'function') workerMod.resetModelCooldowns();
@@ -387,18 +387,18 @@ test('Worker /api/translate-stream defaults to gemini-3.8-flash, falls back to g
       {}
     );
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.translateModel, 'gemini-3.8-flash');
+    assert.equal(healthJson.translateModel, 'gemini-3.5-flash-lite');
 
     const attempts = [];
     globalThis.fetch = async (url, init) => {
       const urlStr = String(url);
       const parsedBody = JSON.parse(init.body);
       attempts.push({ url: urlStr, thinkingConfig: parsedBody?.generationConfig?.thinkingConfig });
-      if (urlStr.includes('gemma-3-27b-it')) {
+      if (urlStr.includes('gemini-3.1-flash-lite')) {
         const sse = 'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"internal reasoning"},{"text":"大家好"}]}}]}\n\ndata: [DONE]\n\n';
         return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
       }
-      if (urlStr.includes('gemini-3.8-flash')) {
+      if (urlStr.includes('gemini-3.5-flash-lite')) {
         return new Response(JSON.stringify({ error: { code: 429, message: 'quota exhausted' } }), { status: 429 });
       }
       return new Response(JSON.stringify({ error: { code: 404, message: 'not found' } }), { status: 404 });
@@ -414,15 +414,15 @@ test('Worker /api/translate-stream defaults to gemini-3.8-flash, falls back to g
       {}
     );
     assert.equal(streamRes.status, 200);
-    assert.equal(streamRes.headers.get('X-LiveSub-Model'), 'gemma-3-27b-it');
+    assert.equal(streamRes.headers.get('X-LiveSub-Model'), 'gemini-3.1-flash-lite');
     const sseText = await streamRes.text();
     assert.ok(sseText.includes('大家好'));
     assert.ok(!sseText.includes('internal reasoning'));
-    const gemmaAttempt = attempts.find(a => a.url.includes('gemma-3-27b-it'));
-    assert.ok(gemmaAttempt);
-    assert.equal(gemmaAttempt.thinkingConfig, undefined);
+    assert.ok(attempts[0].url.includes('gemini-3.5-flash-lite'));
+    assert.deepEqual(attempts[0].thinkingConfig, { thinkingBudget: 0 });
+    assert.ok(attempts[1].url.includes('gemini-3.1-flash-lite'));
 
-    // Second request should skip cooled-down models and hit gemma-3-27b-it directly
+    // Second request should skip cooled-down gemini-3.5-flash-lite and hit gemini-3.1-flash-lite directly
     const prevCount = attempts.length;
     const secondRes = await worker.fetch(
       new Request('http://localhost/api/translate-stream', {
@@ -435,7 +435,7 @@ test('Worker /api/translate-stream defaults to gemini-3.8-flash, falls back to g
     );
     assert.equal(secondRes.status, 200);
     assert.equal(attempts.length - prevCount, 1);
-    assert.ok(attempts[attempts.length - 1].url.includes('gemma-3-27b-it'));
+    assert.ok(attempts[attempts.length - 1].url.includes('gemini-3.1-flash-lite'));
   } finally {
     if (typeof workerMod.resetModelCooldowns === 'function') workerMod.resetModelCooldowns();
     globalThis.fetch = originalFetch;

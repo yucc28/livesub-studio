@@ -20,11 +20,11 @@ const state = {
   cloudStatus: 'probing',
   cloudUrl: '',
   liveModelName: 'gemini-transcribe-live-1',
-  translateModelName: 'gemini-3.8-flash',
+  translateModelName: 'gemini-3.5-flash-lite',
   searchQuery: '',
   starOnly: false,
   prefs: {
-    model: 'gemini-3.8-flash',
+    model: 'gemini-3.5-flash-lite',
     vadThreshold: 18,
     silenceLimitMin: 10,
     requestLimit: 0
@@ -144,9 +144,9 @@ function loadPrefsAndKey() {
 
   const loaded = loadStoredPrefs({ ...state.prefs, speakerOpt: true, lang: 'KO' });
   const rawReqLimit = loaded.requestLimit !== undefined ? Number(loaded.requestLimit) : 0;
-  let resolvedModel = loaded.model || 'gemini-3.8-flash';
-  if (resolvedModel === 'gemini-2.0-flash' || resolvedModel === 'gemini-2.5-flash') resolvedModel = 'gemini-3.8-flash';
-  else if (resolvedModel === 'gemini-2.5-pro') resolvedModel = 'gemini-4-neon';
+  let resolvedModel = loaded.model || 'gemini-3.5-flash-lite';
+  if (resolvedModel === 'gemini-2.0-flash' || resolvedModel === 'gemini-2.5-flash' || resolvedModel === 'gemini-4-neon') resolvedModel = 'gemini-3.5-flash-lite';
+  else if (resolvedModel === 'gemini-2.5-pro') resolvedModel = 'gemini-3.8-flash';
   state.prefs = {
     model: resolvedModel,
     vadThreshold: Number(loaded.vadThreshold) || 18,

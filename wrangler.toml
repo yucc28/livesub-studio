@@ -2,12 +2,15 @@ name = "livesub-studio"
 main = "worker/src/index.js"
 compatibility_date = "2026-12-01"
 
+[placement]
+region = "gcp:us-west1"
+
 [vars]
 GEMINI_LIVE_MODEL = "gemini-transcribe-live-1"
-GEMINI_TRANSLATE_MODEL = "gemini-3.8-flash"
+GEMINI_TRANSLATE_MODEL = "gemini-3.5-flash-lite"
 ALLOWED_ORIGINS = "https://yucc28.github.io,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8787,http://127.0.0.1:8787"
 
 [previews.vars]
 GEMINI_LIVE_MODEL = "gemini-transcribe-live-1"
-GEMINI_TRANSLATE_MODEL = "gemini-3.8-flash"
+GEMINI_TRANSLATE_MODEL = "gemini-3.5-flash-lite"
 ALLOWED_ORIGINS = "https://yucc28.github.io,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8787,http://127.0.0.1:8787"

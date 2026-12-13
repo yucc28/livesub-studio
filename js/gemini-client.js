@@ -57,7 +57,7 @@ async function probeCloudBackend() {
       offline: false,
       baseUrl: base,
       liveModel: data.liveModel || 'gemini-transcribe-live-1',
-      translateModel: data.translateModel || 'gemini-3.8-flash'
+      translateModel: data.translateModel || 'gemini-3.5-flash-lite'
     };
   } catch (e) {
     return { cloudReady: false, offline: true, baseUrl: base };
@@ -447,24 +447,19 @@ async function fetchDirectGeminiWithThinkingFallback(url, payload, signal) {
 }
 
 const CLIENT_TRANSLATE_MODEL_FALLBACKS = [
-  'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
-  'gemini-2.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
   'gemini-3.6-flash',
-  'gemini-2.5-flash',
-  'gemini-2.0-flash',
-  'gemini-2.0-flash-lite',
-  'gemma-3-27b-it',
-  'gemma-3-12b-it',
+  'gemini-3-flash',
   'gemini-4-hydrogen'
 ];
 const CLIENT_VOD_MODEL_FALLBACKS = [
-  'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
-  'gemini-2.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
   'gemini-3.6-flash',
-  'gemini-2.5-flash',
-  'gemini-2.0-flash',
+  'gemini-3-flash',
   'gemini-4-hydrogen'
 ];
 const CLIENT_FALLBACK_STATUSES = new Set([400, 403, 404, 429, 500, 502, 503, 504]);
@@ -617,7 +612,7 @@ async function streamTranslateText({
   }
 
   if (personalKey && personalKey.length > 10) {
-    const modelName = model || 'gemini-3.8-flash';
+    const modelName = model || 'gemini-3.5-flash-lite';
     const prompt = buildDirectTranslatePrompt(cleanText, lang, glossary, prevLines);
     const body = {
       contents: [{ parts: [{ text: prompt }] }],
@@ -732,7 +727,7 @@ async function requestVodSegmentSubtitle({
     const dur = Math.max(1, Number(durationSec) || 10);
     const prompt = `你是追星直播回放字幕師。音訊約 ${dur.toFixed(1)} 秒，語言：${lang || 'KO'}。\n專有名詞對照：${activeGlossary || '無'}\n前文脈絡：${prevCtx || '無'}\n若無清晰人聲請回傳 {"segments":[]}。否則依句子分段回傳嚴格 JSON：{"segments":[{"offsetSec":0,"endOffsetSec":4.5,"original":"原文","translated":"台灣繁體中文"}]}`;
 
-    const modelName = model || 'gemini-3.8-flash';
+    const modelName = model || 'gemini-3.5-flash-lite';
     const payload = {
       contents: [{
         parts: [
