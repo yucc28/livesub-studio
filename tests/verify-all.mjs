@@ -495,4 +495,69 @@ test('audio-live enforces cooldown on 429 and preserves spoken subtitle instead 
   assert.equal(addedLines[1].orig, '안녕하세요');
 });
 
+test('audio-live queues rapid final utterances without aborting previous translations and VAD noise floor stays bounded', async () => {
+  const fs = await import('node:fs');
+  const vm = await import('node:vm');
+  const audioLiveCode = fs.readFileSync(new URL('../js/audio-live.js', import.meta.url), 'utf8');
+
+  const addedLines = [];
+  let abortedCount = 0;
+  const ctx = {
+    console,
+    Date,
+    Math,
+    Infinity,
+    Number,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    state: {
+      isCapturing: true,
+      breakerTripped: false,
+      lang: 'KO',
+      glossary: [],
+      lines: [],
+      prefs: { model: 'gemini-3.5-flash-lite', requestLimit: 0 },
+      currentSession: { requestCount: 0 }
+    },
+    persistSessionMeta: async () => {},
+    updateStatsUI: () => {},
+    setStatusPill: () => {},
+    clearLiveDraftUI: () => {},
+    updateLiveDraftUI: () => {},
+    showToast: () => {},
+    addSubtitleLine: async (orig, trans) => { addedLines.push({ orig, trans }); },
+    streamTranslateText: async ({ text, signal }) => {
+      signal.addEventListener('abort', () => { abortedCount++; });
+      await new Promise(r => setTimeout(r, 35));
+      return { ok: true, translated: `ZH:${text}` };
+    }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(audioLiveCode, ctx);
+
+  await Promise.all([
+    ctx.handleLiveFinalTranscript('첫 번째 문장', Date.now()),
+    ctx.handleLiveFinalTranscript('두 번째 문장', Date.now()),
+    ctx.handleLiveFinalTranscript('세 번째 문장', Date.now())
+  ]);
+
+  assert.equal(abortedCount, 0);
+  assert.equal(addedLines.length, 3);
+  assert.deepEqual(addedLines.map(l => l.trans), ['ZH:첫 번째 문장', 'ZH:두 번째 문장', 'ZH:세 번째 문장']);
+
+  // Verify VAD noiseFloor never drifts upward into normal speech level after 400 soft-audio frames
+  const vadState = VAD.createVocalVadState({ sampleRate: 16000, thresholdPct: 18 });
+  const softSpeech = new Float32Array(512);
+  for (let i = 0; i < softSpeech.length; i++) {
+    softSpeech[i] = 0.09 * Math.sin((2 * Math.PI * 650 * i) / 16000);
+  }
+  let lastRes = null;
+  for (let frame = 0; frame < 400; frame++) {
+    lastRes = VAD.analyzePcmFrame(vadState, softSpeech);
+  }
+  assert.ok(vadState.noiseFloor <= 0.018);
+  assert.equal(lastRes.isSpeech, true);
+});
+
 

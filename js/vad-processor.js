@@ -84,20 +84,20 @@
     const vocalRatio = vocalRms / (totalRms + 1e-6);
     const zcr = len > 1 ? zeroCrossings / (len - 1) : 0;
 
-    // Adaptive ambient noise floor: tracks quiet gaps slowly upward and decays quickly downward
+    // Adaptive ambient noise floor: tracks quiet gaps gently without drifting into speech volume
     if (vocalRms < vadState.noiseFloor) {
       vadState.noiseFloor = vadState.noiseFloor * 0.85 + vocalRms * 0.15;
-    } else if (vocalRms < vadState.noiseFloor * 1.8) {
-      vadState.noiseFloor = vadState.noiseFloor * 0.992 + vocalRms * 0.008;
+    } else if (vocalRms < vadState.noiseFloor * 1.35) {
+      vadState.noiseFloor = vadState.noiseFloor * 0.998 + vocalRms * 0.002;
     }
-    vadState.noiseFloor = Math.max(0.003, Math.min(0.06, vadState.noiseFloor));
+    vadState.noiseFloor = Math.max(0.003, Math.min(0.018, vadState.noiseFloor));
 
-    const effectiveVocal = Math.max(0, vocalRms - vadState.noiseFloor * 0.8);
-    const vocalPct = Math.min(100, Math.round(effectiveVocal * 320));
+    const effectiveVocal = Math.max(0, vocalRms - vadState.noiseFloor * 0.7);
+    const vocalPct = Math.min(100, Math.round(effectiveVocal * 520));
 
     const isSpeech =
       vocalPct >= vadState.thresholdPct &&
-      vocalRatio >= 0.40 &&
+      vocalRatio >= 0.32 &&
       zcr >= 0.008 &&
       zcr <= 0.45;
 
@@ -326,7 +326,7 @@
         this.preRollQueue = [];
         this.maxPreRoll = 3; // 300 ms pre-roll
         this.hangoverFrames = 0;
-        this.maxHangover = 4; // 400 ms hangover before speechEnded
+        this.maxHangover = 8; // 800 ms hangover to bridge natural breath pauses
         this.isSpeechActive = false;
         this.activeFrames = 0;
         this.maxActiveFrames = 120; // 12 s soft boundary flush

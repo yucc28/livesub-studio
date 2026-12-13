@@ -27,6 +27,8 @@ let currentDraftTurnStart = 0;
 let currentDraftLatencyMs = null;
 let translateCooldownUntil = 0;
 let lastRateLimitToastAt = 0;
+let pendingFinalQueue = [];
+let finalQueueDrainPromise = null;
 
 function notifyLiveConfigUpdated() {
   if (liveSession && state.isCapturing) {
@@ -279,6 +281,8 @@ function resetStreamingDraftState() {
   currentDraftLatencyMs = null;
   translateCooldownUntil = 0;
   lastRateLimitToastAt = 0;
+  pendingFinalQueue = [];
+  finalQueueDrainPromise = null;
 }
 
 function notifyRateLimitOnce() {
@@ -382,7 +386,7 @@ function setupScriptProcessorFallback(sourceNode) {
           speechStarted = true;
           preRollBuffers = preRoll.splice(0, preRoll.length);
         }
-        hangover = 4;
+        hangover = 8;
       } else if (speechActive) {
         if (hangover > 0) hangover--;
         else {
@@ -542,116 +546,151 @@ async function runSpeculativeTranslation(text) {
 
 async function handleLiveFinalTranscript(text, turnStartAt) {
   if (!state.isCapturing || state.breakerTripped) return;
-
-  const cap = getEffectiveRequestCap();
-  if (state.currentSession && state.currentSession.requestCount >= cap) {
-    triggerCircuitBreaker(`已達單場請求上限 (${cap} 次)`);
-    return;
-  }
+  const cleanText = String(text || '').trim();
+  if (!cleanText) return;
 
   if (speculativeAbortController) {
     try { speculativeAbortController.abort(); } catch (e) {}
     speculativeAbortController = null;
   }
-  if (finalTranslateAbortController) {
-    try { finalTranslateAbortController.abort(); } catch (e) {}
-  }
-  finalTranslateAbortController = new AbortController();
-  const signal = finalTranslateAbortController.signal;
 
-  currentDraftOriginal = text;
   const startedAt = turnStartAt || currentDraftTurnStart || Date.now();
   currentDraftTurnStart = 0;
   lastSpeculativeText = '';
 
-  if (text === lastSpeculativeCompletedText && lastSpeculativeCompletedTranslation) {
-    const cachedTranslation = lastSpeculativeCompletedTranslation;
-    lastSpeculativeCompletedText = '';
-    lastSpeculativeCompletedTranslation = '';
-    currentDraftLatencyMs = Math.max(150, Date.now() - startedAt);
-    setStatusPill('live', `串流翻譯中 · ${(currentDraftLatencyMs / 1000).toFixed(1)}s`);
-    currentDraftOriginal = '';
-    currentDraftTranslated = '';
-    if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
-    await addSubtitleLine(text, cachedTranslation);
-    return;
-  }
+  const cachedTranslation = (cleanText === lastSpeculativeCompletedText && lastSpeculativeCompletedTranslation)
+    ? lastSpeculativeCompletedTranslation
+    : '';
   lastSpeculativeCompletedText = '';
   lastSpeculativeCompletedTranslation = '';
 
   const fallbackDraft = currentDraftTranslated;
-  if (Date.now() < translateCooldownUntil) {
-    currentDraftOriginal = '';
-    currentDraftTranslated = '';
-    if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
-    await addSubtitleLine(text, fallbackDraft || '（API 頻率冷卻中 · 原文保留）');
-    return;
+  currentDraftOriginal = '';
+  currentDraftTranslated = '';
+
+  pendingFinalQueue.push({
+    text: cleanText,
+    startedAt,
+    fallbackDraft,
+    cachedTranslation
+  });
+
+  // Coalesce backlog only when >3 queued sentences pile up during ultra-fast speech
+  while (pendingFinalQueue.length > 3) {
+    const first = pendingFinalQueue.shift();
+    const second = pendingFinalQueue[0];
+    second.text = `${first.text} ${second.text}`.trim();
+    second.startedAt = Math.min(first.startedAt, second.startedAt);
+    second.cachedTranslation = '';
+    second.fallbackDraft = '';
   }
 
-  if (typeof updateLiveDraftUI === 'function') {
-    updateLiveDraftUI({
-      original: text,
-      translated: fallbackDraft || '正在完成翻譯...',
-      isStreaming: true
+  if (!finalQueueDrainPromise) {
+    finalQueueDrainPromise = drainFinalTranslationQueue().finally(() => {
+      finalQueueDrainPromise = null;
     });
   }
+  return finalQueueDrainPromise;
+}
 
-  try {
-    if (state.currentSession) {
-      state.currentSession.requestCount = (state.currentSession.requestCount || 0) + 1;
-      await persistSessionMeta();
-      updateStatsUI();
-    }
-
-    let firstDeltaAt = 0;
-    const res = await streamTranslateText({
-      text,
-      lang: state.lang,
-      glossary: state.glossary,
-      prevLines: state.lines,
-      model: state.prefs.model,
-      signal,
-      onDelta: (_delta, acc) => {
-        if (signal.aborted) return;
-        if (!firstDeltaAt) firstDeltaAt = Date.now();
-        currentDraftTranslated = acc;
-        if (typeof updateLiveDraftUI === 'function') {
-          updateLiveDraftUI({
-            original: text,
-            translated: acc,
-            isStreaming: true
-          });
-        }
-      }
-    });
-
-    if (res && res.rateLimited) {
-      translateCooldownUntil = Math.max(translateCooldownUntil, Date.now() + (res.backoffMs || 8000));
-      notifyRateLimitOnce();
-      currentDraftOriginal = '';
-      currentDraftTranslated = '';
-      if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
-      await addSubtitleLine(text, fallbackDraft || '（API 頻率限制 · 原文保留）');
+async function drainFinalTranslationQueue() {
+  while (pendingFinalQueue.length > 0) {
+    if (!state.isCapturing || state.breakerTripped) {
+      pendingFinalQueue = [];
       return;
     }
 
-    const finalTranslated = (res && res.translated) ? res.translated : (currentDraftTranslated || text);
-    const doneAt = Date.now();
-    currentDraftLatencyMs = Math.max(180, (firstDeltaAt || doneAt) - startedAt);
-    setStatusPill('live', `串流翻譯中 · ${(currentDraftLatencyMs / 1000).toFixed(1)}s`);
+    const item = pendingFinalQueue.shift();
+    const { text, startedAt, fallbackDraft, cachedTranslation } = item;
 
-    currentDraftOriginal = '';
-    currentDraftTranslated = '';
-    if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
-    await addSubtitleLine(text, finalTranslated);
-  } catch (err) {
-    if (err && err.name === 'AbortError') return;
-    console.error('翻譯失敗:', err);
-    showToast('翻譯異常：' + (err.message || '請稍後再試'), 'amber');
-    currentDraftOriginal = '';
-    currentDraftTranslated = '';
-    if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
-    await addSubtitleLine(text, fallbackDraft || '（翻譯暫時異常 · 原文保留）');
+    const cap = getEffectiveRequestCap();
+    if (state.currentSession && state.currentSession.requestCount >= cap) {
+      pendingFinalQueue = [];
+      triggerCircuitBreaker(`已達單場請求上限 (${cap} 次)`);
+      return;
+    }
+
+    if (cachedTranslation) {
+      currentDraftLatencyMs = Math.max(150, Date.now() - startedAt);
+      setStatusPill('live', `串流翻譯中 · ${(currentDraftLatencyMs / 1000).toFixed(1)}s`);
+      if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
+      await addSubtitleLine(text, cachedTranslation);
+      continue;
+    }
+
+    if (Date.now() < translateCooldownUntil) {
+      if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
+      await addSubtitleLine(text, fallbackDraft || '（API 頻率冷卻中 · 原文保留）');
+      continue;
+    }
+
+    finalTranslateAbortController = new AbortController();
+    const signal = finalTranslateAbortController.signal;
+    let streamTranslated = '';
+
+    if (typeof updateLiveDraftUI === 'function') {
+      updateLiveDraftUI({
+        original: text,
+        translated: fallbackDraft || '正在完成翻譯...',
+        isStreaming: true
+      });
+    }
+
+    try {
+      if (state.currentSession) {
+        state.currentSession.requestCount = (state.currentSession.requestCount || 0) + 1;
+        await persistSessionMeta();
+        updateStatsUI();
+      }
+
+      let firstDeltaAt = 0;
+      const res = await streamTranslateText({
+        text,
+        lang: state.lang,
+        glossary: state.glossary,
+        prevLines: state.lines,
+        model: state.prefs.model,
+        signal,
+        onDelta: (_delta, acc) => {
+          if (signal.aborted) return;
+          if (!firstDeltaAt) firstDeltaAt = Date.now();
+          streamTranslated = acc;
+          if (typeof updateLiveDraftUI === 'function') {
+            updateLiveDraftUI({
+              original: text,
+              translated: acc,
+              isStreaming: true
+            });
+          }
+        }
+      });
+
+      if (res && res.rateLimited) {
+        translateCooldownUntil = Math.max(translateCooldownUntil, Date.now() + (res.backoffMs || 8000));
+        notifyRateLimitOnce();
+        if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
+        await addSubtitleLine(text, fallbackDraft || '（API 頻率限制 · 原文保留）');
+        continue;
+      }
+
+      const finalTranslated = (res && res.translated) ? res.translated : (streamTranslated || fallbackDraft || text);
+      const doneAt = Date.now();
+      currentDraftLatencyMs = Math.max(180, (firstDeltaAt || doneAt) - startedAt);
+      setStatusPill('live', `串流翻譯中 · ${(currentDraftLatencyMs / 1000).toFixed(1)}s`);
+
+      if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
+      await addSubtitleLine(text, finalTranslated);
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      console.error('翻譯失敗:', err);
+      showToast('翻譯異常：' + (err.message || '請稍後再試'), 'amber');
+      if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
+      await addSubtitleLine(text, streamTranslated || fallbackDraft || '（翻譯暫時異常 · 原文保留）');
+    } finally {
+      if (finalTranslateAbortController && finalTranslateAbortController.signal === signal) {
+        finalTranslateAbortController = null;
+      }
+    }
   }
 }
 
