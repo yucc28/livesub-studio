@@ -304,3 +304,76 @@ test('Worker Mode B anti-hotlinking allows yucc28.github.io and blocks untrusted
   }
 });
 
+test('Worker /api/live-token prefers v1alpha first and client thinkingConfig 400 fallback retries cleanly', async () => {
+  const originalFetch = globalThis.fetch;
+  const fs = await import('node:fs');
+  const vm = await import('node:vm');
+
+  try {
+    const authTokenUrls = [];
+    globalThis.fetch = async (url) => {
+      authTokenUrls.push(String(url));
+      if (String(url).includes('/v1alpha/auth_tokens')) {
+        return new Response(JSON.stringify({ name: 'auth_tokens/v1alpha-fast' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const res = await worker.fetch(
+      new Request('http://localhost/api/live-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lang: 'KO' })
+      }),
+      { GEMINI_API_KEY: 'mock-key', ALLOWED_ORIGINS: '*' },
+      {}
+    );
+    const json = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(authTokenUrls.length, 1);
+    assert.ok(authTokenUrls[0].includes('/v1alpha/auth_tokens'));
+    assert.equal(json.apiVersion, 'v1alpha');
+
+    // Verify client fetchDirectGeminiWithThinkingFallback strips thinkingConfig on 400
+    const clientCode = fs.readFileSync(new URL('../js/gemini-client.js', import.meta.url), 'utf8');
+    let directCalls = 0;
+    const ctx = {
+      console,
+      window: { location: { protocol: 'https:', hostname: 'yucc28.github.io', origin: 'https://yucc28.github.io' } },
+      TextDecoder,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      btoa,
+      fetch: async (_url, init) => {
+        directCalls++;
+        const parsed = JSON.parse(init.body);
+        if (parsed.generationConfig && parsed.generationConfig.thinkingConfig) {
+          return new Response(JSON.stringify({ error: { message: 'thinkingBudget 0 unsupported on pro' } }), { status: 400 });
+        }
+        return new Response(JSON.stringify({
+          candidates: [{ content: { parts: [{ text: '{"segments":[{"offsetSec":0,"endOffsetSec":3,"original":"안녕","translated":"安妞"}]}' }] } }]
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+    };
+    vm.createContext(ctx);
+    vm.runInContext(clientCode, ctx);
+
+    const fallbackRes = await ctx.fetchDirectGeminiWithThinkingFallback(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent',
+      {
+        contents: [{ parts: [{ text: 'hi' }] }],
+        generationConfig: { temperature: 0.2, thinkingConfig: { thinkingBudget: 0 } }
+      }
+    );
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(directCalls, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+

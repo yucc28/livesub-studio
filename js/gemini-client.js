@@ -139,11 +139,28 @@ class GeminiLiveSession {
     this.closedByUser = false;
     this.softRotateAt = 0;
     this.hardRotateTimer = null;
+    this.reconnectTimer = null;
+    this.reconnectAttempts = 0;
+    this.maxReconnectAttempts = 5;
     this.rotationInProgress = false;
     this.isSpeechActive = false;
     this.activeTurnStartedAt = 0;
     this.lastInterimText = '';
     this.connectionMode = 'cloud';
+  }
+
+  updateConfig({ lang, glossary } = {}) {
+    let langChanged = false;
+    if (lang && lang !== this.lang) {
+      this.lang = lang;
+      langChanged = true;
+    }
+    if (Array.isArray(glossary)) {
+      this.glossary = glossary;
+    }
+    if (langChanged && this.activeWs && !this.closedByUser) {
+      this.rotateSession();
+    }
   }
 
   async fetchConnectionTicket() {
@@ -283,29 +300,53 @@ class GeminiLiveSession {
   async rotateSession() {
     if (this.closedByUser || this.rotationInProgress) return;
     this.rotationInProgress = true;
+    let candidateWs = null;
     try {
       const ticket = await this.fetchConnectionTicket();
-      const nextWs = await this.openSocketWithTicket(ticket, true);
+      candidateWs = await this.openSocketWithTicket(ticket, true);
+      this.pendingSwapWs = candidateWs;
       if (this.closedByUser) {
-        try { nextWs.close(1000, 'closed'); } catch (e) {}
+        try { candidateWs.close(1000, 'closed'); } catch (e) {}
+        this.pendingSwapWs = null;
         return;
       }
       const oldWs = this.activeWs;
-      this.activeWs = nextWs;
+      this.activeWs = candidateWs;
+      this.pendingSwapWs = null;
+      this.reconnectAttempts = 0;
       this.scheduleRotationTimers();
       if (oldWs) {
         try { oldWs.close(1000, 'session rotated'); } catch (e) {}
       }
     } catch (e) {
+      if (candidateWs) {
+        try { candidateWs.close(1000, 'failed swap'); } catch (err) {}
+      }
+      this.pendingSwapWs = null;
       this.onError(e);
+      throw e;
     } finally {
       this.rotationInProgress = false;
     }
   }
 
-  async reconnectInBackground() {
-    if (this.closedByUser || this.rotationInProgress) return;
-    await this.rotateSession();
+  reconnectInBackground() {
+    if (this.closedByUser || this.rotationInProgress || this.reconnectTimer) return;
+    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+      this.onError(new Error('串流重連已達上限，請點擊停止後重新開始'));
+      return;
+    }
+    const delayMs = Math.min(12000, 1000 * Math.pow(2, this.reconnectAttempts));
+    this.reconnectAttempts++;
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null;
+      if (this.closedByUser) return;
+      try {
+        await this.rotateSession();
+      } catch (e) {
+        this.reconnectInBackground();
+      }
+    }, delayMs);
   }
 
   handleServerMessage(msg) {
@@ -368,11 +409,41 @@ class GeminiLiveSession {
       clearTimeout(this.hardRotateTimer);
       this.hardRotateTimer = null;
     }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.pendingSwapWs) {
+      try { this.pendingSwapWs.close(1000, 'user stopped'); } catch (e) {}
+      this.pendingSwapWs = null;
+    }
     if (this.activeWs) {
       try { this.activeWs.close(1000, 'user stopped'); } catch (e) {}
       this.activeWs = null;
     }
   }
+}
+
+async function fetchDirectGeminiWithThinkingFallback(url, payload, signal) {
+  const sendReq = (bodyObj) => fetch(url, {
+    method: 'POST',
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(bodyObj)
+  });
+
+  let res = await sendReq(payload);
+  if (
+    res.status === 400 &&
+    payload &&
+    payload.generationConfig &&
+    payload.generationConfig.thinkingConfig
+  ) {
+    const cleanConfig = { ...payload.generationConfig };
+    delete cleanConfig.thinkingConfig;
+    res = await sendReq({ ...payload, generationConfig: cleanConfig });
+  }
+  return res;
 }
 
 function buildDirectTranslatePrompt(text, lang, glossary, prevLines) {
@@ -490,12 +561,7 @@ async function streamTranslateText({
         thinkingConfig: { thinkingBudget: 0 }
       }
     };
-    const res = await fetch(url, {
-      method: 'POST',
-      signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
+    const res = await fetchDirectGeminiWithThinkingFallback(url, body, signal);
     if (res.status === 429) {
       return { ok: false, rateLimited: true, backoffMs: 12000 };
     }
@@ -599,24 +665,20 @@ async function requestVodSegmentSubtitle({
 
     const modelName = model || 'gemini-2.5-flash';
     const url = `${GEMINI_REST_BASE}${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(personalKey)}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{
-          parts: [
-            { text: prompt },
-            { inlineData: { mimeType: 'audio/wav', data: base64Audio } }
-          ]
-        }],
-        generationConfig: {
-          temperature: 0.2,
-          responseMimeType: 'application/json',
-          thinkingConfig: { thinkingBudget: 0 }
-        }
-      })
-    });
+    const payload = {
+      contents: [{
+        parts: [
+          { text: prompt },
+          { inlineData: { mimeType: 'audio/wav', data: base64Audio } }
+        ]
+      }],
+      generationConfig: {
+        temperature: 0.2,
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingBudget: 0 }
+      }
+    };
+    const res = await fetchDirectGeminiWithThinkingFallback(url, payload, signal);
 
     if (res.status === 429) {
       return { ok: false, rateLimited: true, backoffMs: 15000 };

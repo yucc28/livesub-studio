@@ -3,7 +3,7 @@
    ========================================================================== */
 window.LIVESUB_DATA = {
   // 留空會自動探測同網域 Worker (/api/health)；若前端架在 GitHub Pages，可填入 Cloudflare Worker 網址
-  DEFAULT_BACKEND_URL: '',
+  DEFAULT_BACKEND_URL: 'https://livesub-studio.yucc28.workers.dev',
 
   DEFAULT_GLOSSARY: [
     { id: 'g_baekhyun', src: '백현', tgt: '伯賢', source: '백현', target: '伯賢', enabled: true, updatedAt: 1733990400000 },
