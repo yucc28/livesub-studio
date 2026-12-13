@@ -23,7 +23,7 @@
 
 1. 至 Cloudflare Dashboard 連結 `yucc28/livesub-studio` 倉庫建立 Worker（會自動讀取 `wrangler.toml`）。
 2. 在 Worker 的 `Settings > Variables and Secrets` 新增 Secret `GEMINI_API_KEY` 並部署。
-3. 取得 `https://livesub-studio-api.<子網域>.workers.dev` 網址後，填入 `data/default-glossary.js` 的 `DEFAULT_BACKEND_URL` 並推送即可。
+3. 取得 `https://livesub-studio.<子網域>.workers.dev` 網址後，填入 `data/default-glossary.js` 的 `DEFAULT_BACKEND_URL` 並推送即可。
 
 若偏好透過 CLI 部署：
 

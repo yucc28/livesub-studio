@@ -347,7 +347,7 @@ async function handleLiveToken(request, env, corsHeaders) {
     bidiGenerateContentSetup: setup
   };
 
-  for (const apiVer of ['v1beta', 'v1alpha']) {
+  for (const apiVer of ['v1alpha', 'v1beta']) {
     try {
       const res = await fetch(`${GEMINI_API_BASE}${apiVer}/auth_tokens`, {
         method: 'POST',

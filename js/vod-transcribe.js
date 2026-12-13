@@ -10,6 +10,7 @@ let vodTranscribing = false;
 let vodAbortFlag = false;
 let vodAbortController = null;
 let pausedVodState = null;
+let lastActiveVodRowId = null;
 
 function setupVodDragDrop() {
   const dz = document.getElementById('vod-dropzone');
@@ -55,9 +56,16 @@ function highlightActiveVodRow(currentSec) {
       break;
     }
   }
-  document.querySelectorAll('#vod-list .sub-row').forEach((row) => {
-    row.classList.toggle('playing', Boolean(activeId && row.id === 'row-' + activeId));
-  });
+  if (activeId === lastActiveVodRowId) return;
+  if (lastActiveVodRowId) {
+    const prevEl = document.getElementById('row-' + lastActiveVodRowId);
+    if (prevEl) prevEl.classList.remove('playing');
+  }
+  lastActiveVodRowId = activeId;
+  if (activeId) {
+    const nextEl = document.getElementById('row-' + activeId);
+    if (nextEl) nextEl.classList.add('playing');
+  }
 }
 
 function updateVodPlayIcon(isPlaying) {

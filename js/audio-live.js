@@ -19,10 +19,21 @@ let speculativeAbortController = null;
 let finalTranslateAbortController = null;
 let lastSpeculativeSentAt = 0;
 let lastSpeculativeText = '';
+let lastSpeculativeCompletedText = '';
+let lastSpeculativeCompletedTranslation = '';
 let currentDraftOriginal = '';
 let currentDraftTranslated = '';
 let currentDraftTurnStart = 0;
 let currentDraftLatencyMs = null;
+
+function notifyLiveConfigUpdated() {
+  if (liveSession && state.isCapturing) {
+    liveSession.updateConfig({
+      lang: state.lang,
+      glossary: state.glossary
+    });
+  }
+}
 
 function initAudioLifecycleListeners() {
   if (wakeLockListenerBound) return;
@@ -258,6 +269,8 @@ function updateCtaUI(running) {
 function resetStreamingDraftState() {
   lastSpeculativeSentAt = 0;
   lastSpeculativeText = '';
+  lastSpeculativeCompletedText = '';
+  lastSpeculativeCompletedTranslation = '';
   currentDraftOriginal = '';
   currentDraftTranslated = '';
   currentDraftTurnStart = 0;
@@ -480,7 +493,7 @@ async function runSpeculativeTranslation(text) {
   const signal = speculativeAbortController.signal;
 
   try {
-    await streamTranslateText({
+    const specRes = await streamTranslateText({
       text,
       lang: state.lang,
       glossary: state.glossary,
@@ -499,6 +512,10 @@ async function runSpeculativeTranslation(text) {
         }
       }
     });
+    if (!signal.aborted && specRes && specRes.ok && specRes.translated) {
+      lastSpeculativeCompletedText = text;
+      lastSpeculativeCompletedTranslation = specRes.translated;
+    }
   } catch (e) {
     // Ignore aborted speculative previews
   }
@@ -527,6 +544,21 @@ async function handleLiveFinalTranscript(text, turnStartAt) {
   const startedAt = turnStartAt || currentDraftTurnStart || Date.now();
   currentDraftTurnStart = 0;
   lastSpeculativeText = '';
+
+  if (text === lastSpeculativeCompletedText && lastSpeculativeCompletedTranslation) {
+    const cachedTranslation = lastSpeculativeCompletedTranslation;
+    lastSpeculativeCompletedText = '';
+    lastSpeculativeCompletedTranslation = '';
+    currentDraftLatencyMs = Math.max(150, Date.now() - startedAt);
+    setStatusPill('live', `串流翻譯中 · ${(currentDraftLatencyMs / 1000).toFixed(1)}s`);
+    currentDraftOriginal = '';
+    currentDraftTranslated = '';
+    if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
+    await addSubtitleLine(text, cachedTranslation);
+    return;
+  }
+  lastSpeculativeCompletedText = '';
+  lastSpeculativeCompletedTranslation = '';
 
   if (typeof updateLiveDraftUI === 'function') {
     updateLiveDraftUI({

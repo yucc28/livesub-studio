@@ -325,6 +325,9 @@ function setLang(lang) {
     if (vodBtn) vodBtn.classList.toggle('active', l === lang);
   });
   savePrefs();
+  if (typeof notifyLiveConfigUpdated === 'function') {
+    notifyLiveConfigUpdated();
+  }
 }
 
 function toggleSpeakerOpt(explicitVal) {
@@ -596,6 +599,9 @@ function renderLiveStage(scrollToBottom = false) {
 }
 
 function renderVodList() {
+  if (typeof lastActiveVodRowId !== 'undefined') {
+    lastActiveVodRowId = null;
+  }
   const el = document.getElementById('vod-list');
   const toolbar = document.getElementById('vod-filter-bar');
   if (!el) return;
@@ -719,6 +725,7 @@ async function addGlossaryTerm(e) {
   renderGlossaryUI();
   renderLiveStage();
   if (state.mode === 'vod') renderVodList();
+  if (typeof notifyLiveConfigUpdated === 'function') notifyLiveConfigUpdated();
   showToast(`已新增詞條：${s} → ${t}`);
 }
 
@@ -730,6 +737,7 @@ async function toggleGlossary(id) {
   if (db) await dbPut('glossary', item);
   renderLiveStage();
   if (state.mode === 'vod') renderVodList();
+  if (typeof notifyLiveConfigUpdated === 'function') notifyLiveConfigUpdated();
 }
 
 async function deleteGlossary(id) {
@@ -738,6 +746,7 @@ async function deleteGlossary(id) {
   renderGlossaryUI();
   renderLiveStage();
   if (state.mode === 'vod') renderVodList();
+  if (typeof notifyLiveConfigUpdated === 'function') notifyLiveConfigUpdated();
 }
 
 function updateStatsUI() {
@@ -835,7 +844,7 @@ function syncTheaterDraftUI(original, translated) {
   if (docPipWin && !docPipWin.closed) {
     const pt = docPipWin.document.getElementById('pip-tgt');
     const ps = docPipWin.document.getElementById('pip-src');
-    if (pt) pt.textContent = translated || '';
+    if (pt) pt.innerHTML = highlightGlossary(translated || '');
     if (ps) ps.textContent = original || '';
   }
 }
@@ -850,7 +859,7 @@ function syncTheaterUI() {
     if (docPipWin && !docPipWin.closed) {
       const pt = docPipWin.document.getElementById('pip-tgt');
       const ps = docPipWin.document.getElementById('pip-src');
-      if (pt) pt.textContent = curr.translated;
+      if (pt) pt.innerHTML = highlightGlossary(curr.translated);
       if (ps) ps.textContent = curr.original;
     }
   }
@@ -874,11 +883,15 @@ async function openDocumentPiP() {
   }
   try {
     docPipWin = await window.documentPictureInPicture.requestWindow({ width: 440, height: 150 });
+    const styleEl = docPipWin.document.createElement('style');
+    styleEl.textContent = '.glossary-hl{color:#99f6e4;background:rgba(20,184,166,0.18);border-bottom:1.5px solid #14b8a6;padding:0 3px;border-radius:4px;}';
+    docPipWin.document.head.appendChild(styleEl);
     docPipWin.document.body.style.cssText = 'margin:0;background:#0b0d11;color:#f1f5f9;font-family:-apple-system,sans-serif;padding:16px;display:flex;flex-direction:column;justify-content:center;height:100vh;box-sizing:border-box;border:1px solid #14b8a6;';
     docPipWin.document.body.innerHTML = `
       <div id="pip-tgt" style="font-size:19px;font-weight:700;line-height:1.4;">等待直播字幕</div>
       <div id="pip-src" style="font-size:13px;color:#94a3b8;margin-top:6px;">LiveSub 置頂字幕小窗</div>
     `;
+    docPipWin.addEventListener('pagehide', () => { docPipWin = null; });
     syncTheaterUI();
   } catch (e) {
     showToast('無法開啟置頂小窗，已維持劇院條模式', 'amber');
