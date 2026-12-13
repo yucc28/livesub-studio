@@ -25,6 +25,8 @@ let currentDraftOriginal = '';
 let currentDraftTranslated = '';
 let currentDraftTurnStart = 0;
 let currentDraftLatencyMs = null;
+let translateCooldownUntil = 0;
+let lastRateLimitToastAt = 0;
 
 function notifyLiveConfigUpdated() {
   if (liveSession && state.isCapturing) {
@@ -275,6 +277,16 @@ function resetStreamingDraftState() {
   currentDraftTranslated = '';
   currentDraftTurnStart = 0;
   currentDraftLatencyMs = null;
+  translateCooldownUntil = 0;
+  lastRateLimitToastAt = 0;
+}
+
+function notifyRateLimitOnce() {
+  const now = Date.now();
+  if (now - lastRateLimitToastAt >= 10000) {
+    lastRateLimitToastAt = now;
+    showToast('觸發 API 頻率限制 (429)，已自動暫緩請求並保留原文', 'amber');
+  }
 }
 
 async function setupStreamingAudioPipeline(stream) {
@@ -474,9 +486,10 @@ function handleLiveInterimTranscript(text, turnStartAt) {
 
   const now = Date.now();
   const shouldSpeculate =
-    text.length >= 8 &&
+    now >= translateCooldownUntil &&
+    text.length >= 12 &&
     text !== lastSpeculativeText &&
-    now - lastSpeculativeSentAt >= 900;
+    now - lastSpeculativeSentAt >= 1800;
 
   if (shouldSpeculate) {
     lastSpeculativeSentAt = now;
@@ -512,9 +525,15 @@ async function runSpeculativeTranslation(text) {
         }
       }
     });
-    if (!signal.aborted && specRes && specRes.ok && specRes.translated) {
-      lastSpeculativeCompletedText = text;
-      lastSpeculativeCompletedTranslation = specRes.translated;
+    if (!signal.aborted && specRes) {
+      if (specRes.rateLimited) {
+        translateCooldownUntil = Math.max(translateCooldownUntil, Date.now() + (specRes.backoffMs || 10000));
+        return;
+      }
+      if (specRes.ok && specRes.translated) {
+        lastSpeculativeCompletedText = text;
+        lastSpeculativeCompletedTranslation = specRes.translated;
+      }
     }
   } catch (e) {
     // Ignore aborted speculative previews
@@ -560,10 +579,19 @@ async function handleLiveFinalTranscript(text, turnStartAt) {
   lastSpeculativeCompletedText = '';
   lastSpeculativeCompletedTranslation = '';
 
+  const fallbackDraft = currentDraftTranslated;
+  if (Date.now() < translateCooldownUntil) {
+    currentDraftOriginal = '';
+    currentDraftTranslated = '';
+    if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
+    await addSubtitleLine(text, fallbackDraft || '（API 頻率冷卻中 · 原文保留）');
+    return;
+  }
+
   if (typeof updateLiveDraftUI === 'function') {
     updateLiveDraftUI({
       original: text,
-      translated: currentDraftTranslated || '正在完成翻譯...',
+      translated: fallbackDraft || '正在完成翻譯...',
       isStreaming: true
     });
   }
@@ -598,7 +626,12 @@ async function handleLiveFinalTranscript(text, turnStartAt) {
     });
 
     if (res && res.rateLimited) {
-      showToast('觸發 API 頻率限制 (429)，已自動暫緩請求', 'amber');
+      translateCooldownUntil = Math.max(translateCooldownUntil, Date.now() + (res.backoffMs || 8000));
+      notifyRateLimitOnce();
+      currentDraftOriginal = '';
+      currentDraftTranslated = '';
+      if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
+      await addSubtitleLine(text, fallbackDraft || '（API 頻率限制 · 原文保留）');
       return;
     }
 
@@ -615,6 +648,10 @@ async function handleLiveFinalTranscript(text, turnStartAt) {
     if (err && err.name === 'AbortError') return;
     console.error('翻譯失敗:', err);
     showToast('翻譯異常：' + (err.message || '請稍後再試'), 'amber');
+    currentDraftOriginal = '';
+    currentDraftTranslated = '';
+    if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
+    await addSubtitleLine(text, fallbackDraft || '（翻譯暫時異常 · 原文保留）');
   }
 }
 

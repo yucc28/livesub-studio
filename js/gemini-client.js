@@ -57,7 +57,7 @@ async function probeCloudBackend() {
       offline: false,
       baseUrl: base,
       liveModel: data.liveModel || 'gemini-transcribe-live-1',
-      translateModel: data.translateModel || 'gemini-4-hydrogen'
+      translateModel: data.translateModel || 'gemini-3.8-flash'
     };
   } catch (e) {
     return { cloudReady: false, offline: true, baseUrl: base };
@@ -447,12 +447,13 @@ async function fetchDirectGeminiWithThinkingFallback(url, payload, signal) {
 }
 
 const CLIENT_TRANSLATE_MODEL_FALLBACKS = [
-  'gemini-4-hydrogen',
   'gemini-3.8-flash',
-  'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
-  'gemini-2.5-flash'
+  'gemini-3.6-flash',
+  'gemini-2.5-flash',
+  'gemini-4-hydrogen'
 ];
+const CLIENT_FALLBACK_STATUSES = new Set([400, 403, 404, 429, 500, 502, 503, 504]);
 
 function buildDirectThinkingConfig(modelName) {
   return /^gemini-4-/i.test(String(modelName || ''))
@@ -465,7 +466,9 @@ async function fetchDirectGeminiWithModelFallback({ primaryModel, endpointSuffix
     [primaryModel, ...CLIENT_TRANSLATE_MODEL_FALLBACKS].map(m => String(m || '').trim()).filter(Boolean)
   ));
   let lastRes = null;
+  let rateLimitedRes = null;
   for (const modelName of candidates) {
+    if (signal && signal.aborted) break;
     const url = `${GEMINI_REST_BASE}${encodeURIComponent(modelName)}:${endpointSuffix}`;
     const nextGenConfig = {
       ...(payload && payload.generationConfig ? payload.generationConfig : {}),
@@ -476,12 +479,18 @@ async function fetchDirectGeminiWithModelFallback({ primaryModel, endpointSuffix
       { ...payload, generationConfig: nextGenConfig },
       signal
     );
-    if (res.status !== 404) {
+    if (res.ok) {
       return res;
     }
+    if (res.status === 429 && !rateLimitedRes) {
+      rateLimitedRes = res;
+    }
     lastRes = res;
+    if (!CLIENT_FALLBACK_STATUSES.has(res.status)) {
+      return res;
+    }
   }
-  return lastRes;
+  return rateLimitedRes || lastRes;
 }
 
 function buildDirectTranslatePrompt(text, lang, glossary, prevLines) {
@@ -515,7 +524,7 @@ async function readSseTextStream(res, onDelta, isUpstreamGemini = false) {
         const parts = obj?.candidates?.[0]?.content?.parts || [];
         let delta = '';
         for (const p of parts) {
-          if (typeof p.text === 'string') delta += p.text;
+          if (p && !p.thought && typeof p.text === 'string') delta += p.text;
         }
         if (delta) {
           accumulated += delta;
@@ -589,7 +598,7 @@ async function streamTranslateText({
   }
 
   if (personalKey && personalKey.length > 10) {
-    const modelName = model || 'gemini-4-hydrogen';
+    const modelName = model || 'gemini-3.8-flash';
     const prompt = buildDirectTranslatePrompt(cleanText, lang, glossary, prevLines);
     const body = {
       contents: [{ parts: [{ text: prompt }] }],
@@ -704,7 +713,7 @@ async function requestVodSegmentSubtitle({
     const dur = Math.max(1, Number(durationSec) || 10);
     const prompt = `你是追星直播回放字幕師。音訊約 ${dur.toFixed(1)} 秒，語言：${lang || 'KO'}。\n專有名詞對照：${activeGlossary || '無'}\n前文脈絡：${prevCtx || '無'}\n若無清晰人聲請回傳 {"segments":[]}。否則依句子分段回傳嚴格 JSON：{"segments":[{"offsetSec":0,"endOffsetSec":4.5,"original":"原文","translated":"台灣繁體中文"}]}`;
 
-    const modelName = model || 'gemini-4-hydrogen';
+    const modelName = model || 'gemini-3.8-flash';
     const payload = {
       contents: [{
         parts: [
@@ -731,7 +740,8 @@ async function requestVodSegmentSubtitle({
       throw new Error(`API 錯誤 (${res.status})`);
     }
     const data = await res.json();
-    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const raw = parts.filter(p => p && !p.thought && typeof p.text === 'string').map(p => p.text).join('');
     return { ok: true, segments: parseVodSegmentsClient(raw, dur) };
   }
 

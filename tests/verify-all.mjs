@@ -376,7 +376,7 @@ test('Worker /api/live-token prefers v1alpha first and client thinkingConfig 400
   }
 });
 
-test('Worker /api/translate-stream defaults to gemini-4-hydrogen and falls back cleanly on 404', async () => {
+test('Worker /api/translate-stream defaults to gemini-3.8-flash, falls back on 429/400/404, and strips thought parts', async () => {
   const originalFetch = globalThis.fetch;
   try {
     const healthRes = await worker.fetch(
@@ -385,18 +385,21 @@ test('Worker /api/translate-stream defaults to gemini-4-hydrogen and falls back 
       {}
     );
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.translateModel, 'gemini-4-hydrogen');
+    assert.equal(healthJson.translateModel, 'gemini-3.8-flash');
 
     const attempts = [];
     globalThis.fetch = async (url, init) => {
       const urlStr = String(url);
       const parsedBody = JSON.parse(init.body);
       attempts.push({ url: urlStr, thinkingConfig: parsedBody?.generationConfig?.thinkingConfig });
-      if (urlStr.includes('gemini-4-hydrogen')) {
-        return new Response(JSON.stringify({ error: { code: 404, message: 'model not found' } }), { status: 404 });
-      }
       if (urlStr.includes('gemini-3.8-flash')) {
-        const sse = 'data: {"candidates":[{"content":{"parts":[{"text":"大家好"}]}}]}\n\ndata: [DONE]\n\n';
+        return new Response(JSON.stringify({ error: { code: 429, message: 'quota exhausted' } }), { status: 429 });
+      }
+      if (urlStr.includes('gemini-3.5-flash-lite')) {
+        return new Response(JSON.stringify({ error: { code: 400, message: 'invalid request' } }), { status: 400 });
+      }
+      if (urlStr.includes('gemini-3.6-flash')) {
+        const sse = 'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"internal reasoning"},{"text":"大家好"}]}}]}\n\ndata: [DONE]\n\n';
         return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
       }
       return new Response('Not Found', { status: 404 });
@@ -414,14 +417,67 @@ test('Worker /api/translate-stream defaults to gemini-4-hydrogen and falls back 
     assert.equal(streamRes.status, 200);
     const sseText = await streamRes.text();
     assert.ok(sseText.includes('大家好'));
-    assert.equal(attempts.length, 2);
-    assert.ok(attempts[0].url.includes('gemini-4-hydrogen'));
-    assert.deepEqual(attempts[0].thinkingConfig, { thinkingLevel: 'LOW' });
-    assert.ok(attempts[1].url.includes('gemini-3.8-flash'));
-    assert.deepEqual(attempts[1].thinkingConfig, { thinkingBudget: 0 });
+    assert.ok(!sseText.includes('internal reasoning'));
+    assert.ok(attempts[0].url.includes('gemini-3.8-flash'));
+    assert.deepEqual(attempts[0].thinkingConfig, { thinkingBudget: 0 });
+    assert.ok(attempts.some(a => a.url.includes('gemini-3.5-flash-lite')));
+    assert.ok(attempts.some(a => a.url.includes('gemini-3.6-flash')));
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('audio-live enforces cooldown on 429 and preserves spoken subtitle instead of dropping it', async () => {
+  const fs = await import('node:fs');
+  const vm = await import('node:vm');
+  const audioLiveCode = fs.readFileSync(new URL('../js/audio-live.js', import.meta.url), 'utf8');
+
+  let translateCalls = 0;
+  let toastCount = 0;
+  let draftCleared = 0;
+  const addedLines = [];
+  const ctx = {
+    console,
+    Date,
+    Math,
+    Infinity,
+    Number,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    state: {
+      isCapturing: true,
+      breakerTripped: false,
+      lang: 'KO',
+      glossary: [],
+      lines: [],
+      prefs: { model: 'gemini-3.8-flash', requestLimit: 0 },
+      currentSession: { requestCount: 0 }
+    },
+    persistSessionMeta: async () => {},
+    updateStatsUI: () => {},
+    setStatusPill: () => {},
+    clearLiveDraftUI: () => { draftCleared++; },
+    updateLiveDraftUI: () => {},
+    showToast: () => { toastCount++; },
+    addSubtitleLine: async (orig, trans) => { addedLines.push({ orig, trans }); },
+    streamTranslateText: async () => {
+      translateCalls++;
+      return { ok: false, rateLimited: true, backoffMs: 8000 };
+    }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(audioLiveCode, ctx);
+
+  await ctx.handleLiveFinalTranscript('이렇게', Date.now());
+  await ctx.handleLiveFinalTranscript('안녕하세요', Date.now());
+
+  assert.equal(translateCalls, 1);
+  assert.equal(toastCount, 1);
+  assert.equal(draftCleared, 2);
+  assert.equal(addedLines.length, 2);
+  assert.equal(addedLines[0].orig, '이렇게');
+  assert.equal(addedLines[1].orig, '안녕하세요');
 });
 
 
