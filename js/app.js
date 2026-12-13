@@ -885,15 +885,41 @@ async function openDocumentPiP() {
     return;
   }
   try {
-    docPipWin = await window.documentPictureInPicture.requestWindow({ width: 440, height: 150 });
+    docPipWin = await window.documentPictureInPicture.requestWindow({ width: 480, height: 124 });
     const styleEl = docPipWin.document.createElement('style');
-    styleEl.textContent = '.glossary-hl{color:#99f6e4;background:rgba(20,184,166,0.18);border-bottom:1.5px solid #14b8a6;padding:0 3px;border-radius:4px;}';
+    styleEl.textContent = [
+      'html{color-scheme:dark;}',
+      'html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Noto Sans TC",sans-serif;overflow:hidden;}',
+      'body{display:flex;flex-direction:column;justify-content:center;padding:12px 16px;box-sizing:border-box;background:rgba(11,13,17,0.58);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);transition:background 160ms ease-out;}',
+      'body[data-bg="clear"]{background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none;}',
+      'body[data-bg="chroma"]{background:#00ff00;backdrop-filter:none;-webkit-backdrop-filter:none;}',
+      '#pip-tgt{font-size:19px;font-weight:700;line-height:1.38;text-shadow:0 1px 4px rgba(0,0,0,0.95),0 0 2px rgba(0,0,0,0.95);}',
+      '#pip-src{font-size:13px;color:#cbd5e1;margin-top:5px;text-shadow:0 1px 3px rgba(0,0,0,0.9);}',
+      '#pip-bg-btn{position:fixed;top:6px;right:8px;font-size:11px;color:#cbd5e1;background:rgba(15,23,42,0.45);border:1px solid rgba(148,163,184,0.3);border-radius:999px;padding:2px 8px;cursor:pointer;opacity:0.25;transition:opacity 150ms;}',
+      'body:hover #pip-bg-btn{opacity:0.95;}',
+      '.glossary-hl{color:#99f6e4;background:rgba(20,184,166,0.22);border-bottom:1.5px solid #14b8a6;padding:0 3px;border-radius:4px;}'
+    ].join('\n');
     docPipWin.document.head.appendChild(styleEl);
-    docPipWin.document.body.style.cssText = 'margin:0;background:#0b0d11;color:#f1f5f9;font-family:-apple-system,sans-serif;padding:16px;display:flex;flex-direction:column;justify-content:center;height:100vh;box-sizing:border-box;border:1px solid #14b8a6;';
+    docPipWin.document.body.dataset.bg = 'clear';
     docPipWin.document.body.innerHTML = `
-      <div id="pip-tgt" style="font-size:19px;font-weight:700;line-height:1.4;">等待直播字幕</div>
-      <div id="pip-src" style="font-size:13px;color:#94a3b8;margin-top:6px;">LiveSub 置頂字幕小窗</div>
+      <button id="pip-bg-btn" type="button" title="切換背景模式">透明</button>
+      <div id="pip-tgt">等待直播字幕</div>
+      <div id="pip-src">LiveSub 置頂字幕小窗</div>
     `;
+    const bgBtn = docPipWin.document.getElementById('pip-bg-btn');
+    if (bgBtn) {
+      const modes = [
+        { key: 'clear', label: '透明' },
+        { key: 'glass', label: '半透' },
+        { key: 'chroma', label: '綠幕' }
+      ];
+      let modeIdx = 0;
+      bgBtn.addEventListener('click', () => {
+        modeIdx = (modeIdx + 1) % modes.length;
+        docPipWin.document.body.dataset.bg = modes[modeIdx].key;
+        bgBtn.textContent = modes[modeIdx].label;
+      });
+    }
     docPipWin.addEventListener('pagehide', () => { docPipWin = null; });
     syncTheaterUI();
   } catch (e) {

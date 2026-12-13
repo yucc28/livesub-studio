@@ -423,16 +423,28 @@ async function runVodQueue(speechPlan, startIndex = 0) {
           .filter(l => Number(l.sourceSec) < seg.startSec)
           .slice(-3);
 
-        result = await requestVodSegmentSubtitle({
-          base64Audio,
-          mimeType: 'audio/wav',
-          durationSec: sliceDur,
-          lang: state.lang,
-          glossary: state.glossary,
-          prevLines: contextSlice,
-          model: state.prefs.model,
-          signal: vodAbortController.signal
-        });
+        try {
+          result = await requestVodSegmentSubtitle({
+            base64Audio,
+            mimeType: 'audio/wav',
+            durationSec: sliceDur,
+            lang: state.lang,
+            glossary: state.glossary,
+            prevLines: contextSlice,
+            model: state.prefs.model,
+            signal: vodAbortController.signal
+          });
+        } catch (chunkErr) {
+          if (chunkErr && chunkErr.name === 'AbortError') return;
+          console.warn(`VOD 片段 ${idx + 1} 轉錄異常 (第 ${attempt + 1} 次):`, chunkErr);
+          if (attempt === 0) {
+            const ok = await sleepInterruptible(2000);
+            if (!ok) return;
+            continue;
+          }
+          result = { ok: false, segments: [] };
+          break;
+        }
 
         if (result && result.rateLimited) {
           showToast('遇到 API 頻率限制 (429)，已自動退避 12 秒重試', 'amber');

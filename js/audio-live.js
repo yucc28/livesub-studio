@@ -200,6 +200,10 @@ async function startCapture() {
       lang: state.lang,
       glossary: state.glossary,
       onStatus: (mode) => {
+        if (mode === 'reconnecting') {
+          setStatusPill('silent', '串流重連中...');
+          return;
+        }
         const label = mode === 'byok' ? '串流翻譯中 (自備金鑰)' : '串流翻譯中';
         setStatusPill('live', label);
       },
@@ -380,7 +384,8 @@ function setupScriptProcessorFallback(sourceNode) {
       let speechStarted = false;
       let speechEnded = false;
       let preRollBuffers = null;
-      if (res.isSpeech) {
+      const hasAudio = res.isSpeech || res.totalRms >= 0.004;
+      if (hasAudio) {
         if (!speechActive) {
           speechActive = true;
           speechStarted = true;
@@ -403,7 +408,8 @@ function setupScriptProcessorFallback(sourceNode) {
         pcmBuffer: int16.buffer,
         preRollBuffers,
         vocalPct: res.vocalPct,
-        isSpeech: speechActive || speechEnded,
+        isSpeech: res.isSpeech || speechActive,
+        hasAudio: speechActive || speechEnded,
         speechStarted,
         speechEnded
       });
@@ -420,7 +426,7 @@ function handleProcessedAudioFrame(frame) {
 
   updateMeterUI(frame.vocalPct || 0);
 
-  if (frame.isSpeech) {
+  if (frame.hasAudio || frame.isSpeech) {
     consecutiveSilenceMs = 0;
     silenceBucketMs = 0;
 
@@ -491,9 +497,9 @@ function handleLiveInterimTranscript(text, turnStartAt) {
   const now = Date.now();
   const shouldSpeculate =
     now >= translateCooldownUntil &&
-    text.length >= 12 &&
+    text.length >= 28 &&
     text !== lastSpeculativeText &&
-    now - lastSpeculativeSentAt >= 1800;
+    now - lastSpeculativeSentAt >= 3500;
 
   if (shouldSpeculate) {
     lastSpeculativeSentAt = now;

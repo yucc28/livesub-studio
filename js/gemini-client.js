@@ -315,6 +315,7 @@ class GeminiLiveSession {
       this.pendingSwapWs = null;
       this.reconnectAttempts = 0;
       this.scheduleRotationTimers();
+      this.onStatus(this.connectionMode);
       if (oldWs) {
         try { oldWs.close(1000, 'session rotated'); } catch (e) {}
       }
@@ -338,6 +339,7 @@ class GeminiLiveSession {
     }
     const delayMs = Math.min(12000, 1000 * Math.pow(2, this.reconnectAttempts));
     this.reconnectAttempts++;
+    this.onStatus('reconnecting');
     this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = null;
       if (this.closedByUser) return;
@@ -371,6 +373,13 @@ class GeminiLiveSession {
     const finalInput = sc.inputTranscription || sc.input_transcription;
     if (finalInput && typeof finalInput.text === 'string' && finalInput.text.trim()) {
       const cleanFinal = finalInput.text.trim();
+      if (finalInput.finished === false) {
+        if (cleanFinal !== this.lastInterimText) {
+          this.lastInterimText = cleanFinal;
+          this.onInterim(cleanFinal, this.activeTurnStartedAt || Date.now());
+        }
+        return;
+      }
       const startedAt = this.activeTurnStartedAt || Date.now();
       this.lastInterimText = '';
       this.activeTurnStartedAt = 0;
