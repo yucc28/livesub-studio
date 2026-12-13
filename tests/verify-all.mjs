@@ -228,3 +228,79 @@ test('parseVodSegmentsJson handles markdown fences and bounds timestamps cleanly
   assert.equal(parsed[0].offsetSec, 0);
   assert.equal(parsed[0].endOffsetSec, 12);
 });
+
+test('Worker Mode B anti-hotlinking allows yucc28.github.io and blocks untrusted origins', async () => {
+  const originalFetch = globalThis.fetch;
+  const modeBEnv = {
+    GEMINI_API_KEY: 'test-mock-key',
+    GEMINI_LIVE_MODEL: 'gemini-transcribe-live-1',
+    GEMINI_TRANSLATE_MODEL: 'gemini-2.5-flash'
+  };
+
+  try {
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/auth_tokens')) {
+        return new Response(JSON.stringify({ name: 'auth_tokens/mode-b-token' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      throw new Error('Unexpected fetch url: ' + url);
+    };
+
+    // Direct browser open of /api/health without Origin header -> allowed
+    const healthRes = await worker.fetch(
+      new Request('https://livesub-studio-api.demo.workers.dev/api/health'),
+      modeBEnv,
+      {}
+    );
+    assert.equal(healthRes.status, 200);
+
+    // Authorized GitHub Pages origin -> allowed
+    const okRes = await worker.fetch(
+      new Request('https://livesub-studio-api.demo.workers.dev/api/live-token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Origin': 'https://yucc28.github.io'
+        },
+        body: JSON.stringify({ lang: 'KO' })
+      }),
+      modeBEnv,
+      {}
+    );
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get('Access-Control-Allow-Origin'), 'https://yucc28.github.io');
+
+    // Untrusted third-party origin -> blocked 403
+    const blockedRes = await worker.fetch(
+      new Request('https://livesub-studio-api.demo.workers.dev/api/live-token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Origin': 'https://untrusted-site.example.com'
+        },
+        body: JSON.stringify({ lang: 'KO' })
+      }),
+      modeBEnv,
+      {}
+    );
+    assert.equal(blockedRes.status, 403);
+    assert.equal(blockedRes.headers.get('Access-Control-Allow-Origin'), null);
+
+    // Missing Origin on remote quota endpoint -> blocked 403
+    const noOriginRes = await worker.fetch(
+      new Request('https://livesub-studio-api.demo.workers.dev/api/live-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lang: 'KO' })
+      }),
+      modeBEnv,
+      {}
+    );
+    assert.equal(noOriginRes.status, 403);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

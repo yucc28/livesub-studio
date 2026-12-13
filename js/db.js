@@ -161,9 +161,19 @@ function clearStoredApiKey() {
   } catch (e) {}
 }
 
+function normalizeBackendUrl(val) {
+  const clean = String(val || '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  if (/^https?:\/\//i.test(clean)) return clean;
+  if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/.*)?$/i.test(clean)) {
+    return 'http://' + clean;
+  }
+  return 'https://' + clean;
+}
+
 function getStoredBackendUrl() {
   try {
-    return (localStorage.getItem(BACKEND_URL_STORAGE_KEY) || '').trim().replace(/\/+$/, '');
+    return normalizeBackendUrl(localStorage.getItem(BACKEND_URL_STORAGE_KEY) || '');
   } catch (e) {
     return '';
   }
@@ -171,7 +181,7 @@ function getStoredBackendUrl() {
 
 function setStoredBackendUrl(val) {
   try {
-    const clean = String(val || '').trim().replace(/\/+$/, '');
+    const clean = normalizeBackendUrl(val);
     if (clean) {
       localStorage.setItem(BACKEND_URL_STORAGE_KEY, clean);
     } else {

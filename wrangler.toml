@@ -1,13 +1,8 @@
-name = "livesub-studio"
+name = "livesub-studio-api"
 main = "worker/src/index.js"
 compatibility_date = "2026-12-01"
-
-[assets]
-directory = "."
-binding = "ASSETS"
-run_worker_first = ["/api", "/api/*", "/ws", "/ws/*"]
 
 [vars]
 GEMINI_LIVE_MODEL = "gemini-transcribe-live-1"
 GEMINI_TRANSLATE_MODEL = "gemini-2.5-flash"
-ALLOWED_ORIGINS = "*"
+ALLOWED_ORIGINS = "https://yucc28.github.io,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8787,http://127.0.0.1:8787"

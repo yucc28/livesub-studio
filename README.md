@@ -17,23 +17,27 @@
 - `wrangler.toml` / `.assetsignore`：Cloudflare Workers 靜態資源與 API 路由設定
 - `tests/dev-server.mjs` / `tests/verify-all.mjs`：本機整合測試伺服器與自動化驗證套件
 
-## Cloudflare Worker 一站部署（推薦）
+## 方式 B 部署說明：GitHub Pages 前端 ＋ Cloudflare API Worker（預設設定）
 
-站長僅需準備一組 Gemini API Key，將前端靜態資源與 Worker API 一併部署至 Cloudflare，訪客無需填寫任何金鑰即可開啟使用：
+目前專案預設將前端託管於 GitHub Pages（`https://yucc28.github.io/livesub-studio/`），由 Cloudflare Worker `livesub-studio-api` 負責託管 `GEMINI_API_KEY` 並鎖定僅允許授權網域呼叫：
+
+1. 至 Cloudflare Dashboard 連結 `yucc28/livesub-studio` 倉庫建立 Worker（會自動讀取 `wrangler.toml`）。
+2. 在 Worker 的 `Settings > Variables and Secrets` 新增 Secret `GEMINI_API_KEY` 並部署。
+3. 取得 `https://livesub-studio-api.<子網域>.workers.dev` 網址後，填入 `data/default-glossary.js` 的 `DEFAULT_BACKEND_URL` 並推送即可。
+
+若偏好透過 CLI 部署：
 
 ```bash
 npx wrangler secret put GEMINI_API_KEY
 npx wrangler deploy
 ```
 
-若希望繼續由 GitHub Pages 託管前端，僅將 `worker/src/index.js` 部署至 Cloudflare Workers 後，於 `data/default-glossary.js` 設定 `DEFAULT_BACKEND_URL` 為您的 Worker 網址即可。
-
 ## 本機開發與測試
 
-啟動含 Worker API 路由的本機伺服器（安全上下文 `http://127.0.0.1:8080`）：
+啟動含 Worker API 路由的本機伺服器（安全上下文 `http://127.0.0.1:8787`）：
 
 ```bash
-GEMINI_API_KEY="您的金鑰" node tests/dev-server.mjs
+GEMINI_API_KEY="您的金鑰" PORT=8787 node tests/dev-server.mjs
 ```
 
 執行自動化測試：

@@ -6,6 +6,7 @@
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/';
 const DEFAULT_LIVE_MODEL = 'gemini-transcribe-live-1';
 const DEFAULT_TRANSLATE_MODEL = 'gemini-2.5-flash';
+const DEFAULT_ALLOWED_ORIGINS = 'https://yucc28.github.io,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8787,http://127.0.0.1:8787';
 
 const LANG_TO_BCP47 = {
   KO: ['ko-KR'],
@@ -21,28 +22,62 @@ const LANG_LABEL = {
   AUTO: '自動偵測（韓/日/英混合）'
 };
 
-export function buildCorsHeaders(request, env) {
-  const configured = (env && env.ALLOWED_ORIGINS ? String(env.ALLOWED_ORIGINS) : '*').trim();
-  const origin = request.headers.get('Origin');
-  let allowOrigin = '*';
+function parseAllowedOrigins(env) {
+  const raw = (env && env.ALLOWED_ORIGINS != null && String(env.ALLOWED_ORIGINS).trim() !== '')
+    ? String(env.ALLOWED_ORIGINS).trim()
+    : DEFAULT_ALLOWED_ORIGINS;
+  if (raw === '*') return { wildcard: true, list: [] };
+  const list = raw
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  return { wildcard: false, list };
+}
 
-  if (configured !== '*') {
-    const allowedList = configured.split(',').map((s) => s.trim()).filter(Boolean);
-    if (origin && allowedList.includes(origin)) {
-      allowOrigin = origin;
-    } else if (allowedList.length > 0) {
-      allowOrigin = allowedList[0];
-    }
-  } else if (origin) {
-    allowOrigin = origin;
+export function isOriginPermitted(request, env) {
+  const { wildcard, list } = parseAllowedOrigins(env);
+  if (wildcard) return true;
+
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const originHeader = request.headers.get('Origin');
+  const origin = originHeader ? originHeader.trim().replace(/\/+$/, '') : '';
+
+  if (origin) {
+    return origin === url.origin || list.includes(origin);
   }
 
-  return {
-    'Access-Control-Allow-Origin': allowOrigin,
+  if (request.method === 'GET' && (path === '/' || path === '/api/health')) {
+    return true;
+  }
+
+  return url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+}
+
+export function buildCorsHeaders(request, env) {
+  const { wildcard, list } = parseAllowedOrigins(env);
+  const originHeader = request.headers.get('Origin');
+  const origin = originHeader ? originHeader.trim().replace(/\/+$/, '') : '';
+  const url = new URL(request.url);
+  let allowOrigin = '';
+
+  if (wildcard) {
+    allowOrigin = origin || '*';
+  } else if (origin && (origin === url.origin || list.includes(origin))) {
+    allowOrigin = origin;
+  } else if (!origin && list.length > 0) {
+    allowOrigin = list[0];
+  }
+
+  const headers = {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     'Vary': 'Origin'
   };
+  if (allowOrigin) {
+    headers['Access-Control-Allow-Origin'] = allowOrigin;
+  }
+  return headers;
 }
 
 export function jsonResponse(payload, status = 200, corsHeaders = {}) {
@@ -672,6 +707,19 @@ export default {
     if (path === '/api/health' && request.method === 'GET') {
       return handleHealth(request, env, corsHeaders);
     }
+
+    if (
+      path === '/api/live-token' ||
+      path === '/ws/live' ||
+      path === '/api/translate-stream' ||
+      path === '/api/translate' ||
+      path === '/api/vod-chunk'
+    ) {
+      if (!isOriginPermitted(request, env)) {
+        return jsonResponse({ ok: false, error: '拒絕非授權網域連線' }, 403, corsHeaders);
+      }
+    }
+
     if (path === '/api/live-token' && request.method === 'POST') {
       return handleLiveToken(request, env, corsHeaders);
     }

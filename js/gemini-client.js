@@ -13,15 +13,22 @@ const LANG_TO_BCP47_CLIENT = {
 };
 
 function resolveBackendBaseUrl() {
-  const stored = typeof getStoredBackendUrl === 'function' ? getStoredBackendUrl() : '';
-  if (stored) return stored.replace(/\/+$/, '');
+  const norm = typeof normalizeBackendUrl === 'function'
+    ? normalizeBackendUrl
+    : (v) => String(v || '').trim().replace(/\/+$/, '');
+
+  const stored = typeof getStoredBackendUrl === 'function' ? norm(getStoredBackendUrl()) : '';
+  if (stored) return stored;
 
   const configured = (window.LIVESUB_DATA && window.LIVESUB_DATA.DEFAULT_BACKEND_URL)
-    ? String(window.LIVESUB_DATA.DEFAULT_BACKEND_URL).trim()
+    ? norm(window.LIVESUB_DATA.DEFAULT_BACKEND_URL)
     : '';
-  if (configured) return configured.replace(/\/+$/, '');
+  if (configured) return configured;
 
   if (window.location && /^https?:$/i.test(window.location.protocol)) {
+    if (/\.github\.io$/i.test(window.location.hostname || '')) {
+      return '';
+    }
     return window.location.origin.replace(/\/+$/, '');
   }
   return '';
