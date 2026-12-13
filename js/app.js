@@ -20,11 +20,11 @@ const state = {
   cloudStatus: 'probing',
   cloudUrl: '',
   liveModelName: 'gemini-transcribe-live-1',
-  translateModelName: 'gemini-4-hydrogen',
+  translateModelName: 'gemini-3.8-flash',
   searchQuery: '',
   starOnly: false,
   prefs: {
-    model: 'gemini-4-hydrogen',
+    model: 'gemini-3.8-flash',
     vadThreshold: 18,
     silenceLimitMin: 10,
     requestLimit: 0
@@ -144,8 +144,8 @@ function loadPrefsAndKey() {
 
   const loaded = loadStoredPrefs({ ...state.prefs, speakerOpt: true, lang: 'KO' });
   const rawReqLimit = loaded.requestLimit !== undefined ? Number(loaded.requestLimit) : 0;
-  let resolvedModel = loaded.model || 'gemini-4-hydrogen';
-  if (resolvedModel === 'gemini-2.0-flash') resolvedModel = 'gemini-4-hydrogen';
+  let resolvedModel = loaded.model || 'gemini-3.8-flash';
+  if (resolvedModel === 'gemini-2.0-flash' || resolvedModel === 'gemini-2.5-flash') resolvedModel = 'gemini-3.8-flash';
   else if (resolvedModel === 'gemini-2.5-pro') resolvedModel = 'gemini-4-neon';
   state.prefs = {
     model: resolvedModel,

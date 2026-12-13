@@ -5,14 +5,15 @@
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/';
 const DEFAULT_LIVE_MODEL = 'gemini-transcribe-live-1';
-const DEFAULT_TRANSLATE_MODEL = 'gemini-4-hydrogen';
+const DEFAULT_TRANSLATE_MODEL = 'gemini-3.8-flash';
 const TRANSLATE_MODEL_FALLBACKS = [
-  'gemini-4-hydrogen',
   'gemini-3.8-flash',
-  'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
-  'gemini-2.5-flash'
+  'gemini-3.6-flash',
+  'gemini-2.5-flash',
+  'gemini-4-hydrogen'
 ];
+const FALLBACK_UPSTREAM_STATUSES = new Set([400, 403, 404, 429, 500, 502, 503, 504]);
 const DEFAULT_ALLOWED_ORIGINS = 'https://yucc28.github.io,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8787,http://127.0.0.1:8787';
 
 const LANG_TO_BCP47 = {
@@ -322,7 +323,9 @@ async function callGeminiWithModelFallback({ primaryModel, endpointSuffix, apiKe
     [primaryModel, ...TRANSLATE_MODEL_FALLBACKS].map(m => String(m || '').trim()).filter(Boolean)
   ));
   let lastRes = null;
+  let rateLimitedRes = null;
   for (const modelName of candidates) {
+    if (signal && signal.aborted) break;
     const url = `${GEMINI_API_BASE}v1beta/models/${encodeURIComponent(modelName)}:${endpointSuffix}`;
     const nextGenConfig = {
       ...(payload && payload.generationConfig ? payload.generationConfig : {}),
@@ -330,12 +333,39 @@ async function callGeminiWithModelFallback({ primaryModel, endpointSuffix, apiKe
     };
     const modelPayload = { ...payload, generationConfig: nextGenConfig };
     const res = await callGeminiWithThinkingFallback(url, apiKey, modelPayload, signal);
-    if (res.status !== 404) {
+    if (res.ok) {
       return res;
     }
+    if (res.status === 429 && !rateLimitedRes) {
+      rateLimitedRes = res;
+    }
     lastRes = res;
+    if (!FALLBACK_UPSTREAM_STATUSES.has(res.status)) {
+      return res;
+    }
   }
-  return lastRes;
+  return rateLimitedRes || lastRes;
+}
+
+function extractPartsText(parts) {
+  if (!Array.isArray(parts)) return '';
+  let out = '';
+  for (const p of parts) {
+    if (p && !p.thought && typeof p.text === 'string') {
+      out += p.text;
+    }
+  }
+  return out;
+}
+
+async function readSafeUpstreamDetail(res) {
+  try {
+    const errJson = await res.json();
+    const rawMsg = String(errJson?.error?.message || '').trim();
+    return rawMsg.replace(/[?&]key=[^&\s]+/gi, '').slice(0, 140);
+  } catch (e) {
+    return '';
+  }
 }
 
 async function handleHealth(request, env, corsHeaders) {
@@ -546,7 +576,12 @@ async function handleTranslateStream(request, env, corsHeaders) {
     return jsonResponse({ ok: false, rateLimited: true, backoffMs: 8000 }, 429, corsHeaders);
   }
   if (!upstreamRes.ok || !upstreamRes.body) {
-    return jsonResponse({ ok: false, error: `翻譯請求失敗 (${upstreamRes.status})` }, upstreamRes.status || 502, corsHeaders);
+    const detail = await readSafeUpstreamDetail(upstreamRes);
+    return jsonResponse(
+      { ok: false, error: `翻譯請求失敗 (${upstreamRes.status})`, ...(detail ? { detail } : {}) },
+      upstreamRes.status || 502,
+      corsHeaders
+    );
   }
 
   const encoder = new TextEncoder();
@@ -578,11 +613,7 @@ async function handleTranslateStream(request, env, corsHeaders) {
             if (!rawJson || rawJson === '[DONE]') continue;
             try {
               const chunkObj = JSON.parse(rawJson);
-              const parts = chunkObj?.candidates?.[0]?.content?.parts || [];
-              let delta = '';
-              for (const p of parts) {
-                if (typeof p.text === 'string') delta += p.text;
-              }
+              const delta = extractPartsText(chunkObj?.candidates?.[0]?.content?.parts);
               if (delta) {
                 accumulated += delta;
                 sendSse({ delta });
@@ -596,11 +627,7 @@ async function handleTranslateStream(request, env, corsHeaders) {
           if (rawJson && rawJson !== '[DONE]') {
             try {
               const chunkObj = JSON.parse(rawJson);
-              const parts = chunkObj?.candidates?.[0]?.content?.parts || [];
-              let delta = '';
-              for (const p of parts) {
-                if (typeof p.text === 'string') delta += p.text;
-              }
+              const delta = extractPartsText(chunkObj?.candidates?.[0]?.content?.parts);
               if (delta) {
                 accumulated += delta;
                 sendSse({ delta });
@@ -671,11 +698,12 @@ async function handleTranslateUnary(request, env, corsHeaders) {
     return jsonResponse({ ok: false, rateLimited: true, backoffMs: 8000 }, 429, corsHeaders);
   }
   if (!res.ok) {
-    return jsonResponse({ ok: false, error: `翻譯失敗 (${res.status})` }, res.status, corsHeaders);
+    const detail = await readSafeUpstreamDetail(res);
+    return jsonResponse({ ok: false, error: `翻譯失敗 (${res.status})`, ...(detail ? { detail } : {}) }, res.status, corsHeaders);
   }
 
   const data = await res.json();
-  const translated = String(data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+  const translated = extractPartsText(data?.candidates?.[0]?.content?.parts).trim();
   return jsonResponse({ ok: true, translated }, 200, corsHeaders);
 }
 
@@ -730,11 +758,12 @@ async function handleVodChunk(request, env, corsHeaders) {
     return jsonResponse({ ok: false, rateLimited: true, backoffMs: 12000 }, 429, corsHeaders);
   }
   if (!res.ok) {
-    return jsonResponse({ ok: false, error: `VOD 轉錄失敗 (${res.status})` }, res.status, corsHeaders);
+    const detail = await readSafeUpstreamDetail(res);
+    return jsonResponse({ ok: false, error: `VOD 轉錄失敗 (${res.status})`, ...(detail ? { detail } : {}) }, res.status, corsHeaders);
   }
 
   const data = await res.json();
-  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  const rawText = extractPartsText(data?.candidates?.[0]?.content?.parts);
   const segments = parseVodSegmentsJson(rawText, durationSec);
   return jsonResponse({ ok: true, segments }, 200, corsHeaders);
 }
