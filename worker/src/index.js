@@ -5,26 +5,21 @@
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/';
 const DEFAULT_LIVE_MODEL = 'gemini-transcribe-live-1';
-const DEFAULT_TRANSLATE_MODEL = 'gemini-3.8-flash';
+const DEFAULT_TRANSLATE_MODEL = 'gemini-3.5-flash-lite';
 const TRANSLATE_MODEL_FALLBACKS = [
-  'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
-  'gemini-2.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
   'gemini-3.6-flash',
-  'gemini-2.5-flash',
-  'gemini-2.0-flash',
-  'gemini-2.0-flash-lite',
-  'gemma-3-27b-it',
-  'gemma-3-12b-it',
+  'gemini-3-flash',
   'gemini-4-hydrogen'
 ];
 const VOD_MODEL_FALLBACKS = [
-  'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
-  'gemini-2.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
   'gemini-3.6-flash',
-  'gemini-2.5-flash',
-  'gemini-2.0-flash',
+  'gemini-3-flash',
   'gemini-4-hydrogen'
 ];
 const FALLBACK_UPSTREAM_STATUSES = new Set([400, 403, 404, 429, 500, 502, 503, 504]);
@@ -420,7 +415,8 @@ async function handleHealth(request, env, corsHeaders) {
     ok: true,
     cloudReady: Boolean(env && env.GEMINI_API_KEY),
     liveModel,
-    translateModel
+    translateModel,
+    ...(request && request.cf && request.cf.colo ? { colo: request.cf.colo } : {})
   };
   const reqUrl = new URL(request.url);
   if (reqUrl.searchParams.get('models') === '1' && env && env.GEMINI_API_KEY && isOriginPermitted(request, env)) {

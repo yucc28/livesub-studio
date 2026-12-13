@@ -7,7 +7,7 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0d11'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%2314b8a6'/%3E%3C/svg%3E" />
   <script>
     // Single-point cache buster: bump ASSET_VERSION once to refresh all static assets.
-    window.ASSET_VERSION = "20261213-4";
+    window.ASSET_VERSION = "20261213-5";
 
     (function loadAssets(v) {
       var q = "?v=" + encodeURIComponent(v);
@@ -323,10 +323,10 @@
             <div class="field-group">
               <label class="field-label" for="model-select">備援翻譯模型</label>
               <select id="model-select" class="input-box" onchange="savePrefs()">
-                <option value="gemini-3.8-flash">gemini-3.8-flash（推薦 · 極速高配額口譯）</option>
-                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（輕量高吞吐備援）</option>
-                <option value="gemini-4-hydrogen">gemini-4-hydrogen（高階口譯 · 限額較嚴）</option>
-                <option value="gemini-4-neon">gemini-4-neon（高精準語氣潤飾）</option>
+                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（推薦 · 每日 500 次免費額度）</option>
+                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite（備援 · 每日 500 次免費額度）</option>
+                <option value="gemini-3.8-flash">gemini-3.8-flash（高階口譯 · 每日 20 次）</option>
+                <option value="gemini-4-hydrogen">gemini-4-hydrogen（旗艦口譯 · 每日 20 次）</option>
               </select>
             </div>
           </div>
