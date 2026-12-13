@@ -449,34 +449,53 @@ async function fetchDirectGeminiWithThinkingFallback(url, payload, signal) {
 const CLIENT_TRANSLATE_MODEL_FALLBACKS = [
   'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-lite',
   'gemini-3.6-flash',
   'gemini-2.5-flash',
+  'gemini-2.0-flash',
+  'gemini-2.0-flash-lite',
+  'gemma-3-27b-it',
+  'gemma-3-12b-it',
+  'gemini-4-hydrogen'
+];
+const CLIENT_VOD_MODEL_FALLBACKS = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-2.5-flash',
+  'gemini-2.0-flash',
   'gemini-4-hydrogen'
 ];
 const CLIENT_FALLBACK_STATUSES = new Set([400, 403, 404, 429, 500, 502, 503, 504]);
 
 function buildDirectThinkingConfig(modelName) {
-  return /^gemini-4-/i.test(String(modelName || ''))
+  const name = String(modelName || '');
+  if (/^gemma-/i.test(name)) return null;
+  return /^gemini-4-/i.test(name)
     ? { thinkingLevel: 'LOW' }
     : { thinkingBudget: 0 };
 }
 
-async function fetchDirectGeminiWithModelFallback({ primaryModel, endpointSuffix, payload, signal }) {
+async function fetchDirectGeminiWithModelFallback({ primaryModel, fallbackList = CLIENT_TRANSLATE_MODEL_FALLBACKS, endpointSuffix, payload, signal }) {
   const candidates = Array.from(new Set(
-    [primaryModel, ...CLIENT_TRANSLATE_MODEL_FALLBACKS].map(m => String(m || '').trim()).filter(Boolean)
+    [primaryModel, ...fallbackList].map(m => String(m || '').trim()).filter(Boolean)
   ));
   let lastRes = null;
   let rateLimitedRes = null;
   for (const modelName of candidates) {
     if (signal && signal.aborted) break;
     const url = `${GEMINI_REST_BASE}${encodeURIComponent(modelName)}:${endpointSuffix}`;
-    const nextGenConfig = {
-      ...(payload && payload.generationConfig ? payload.generationConfig : {}),
-      thinkingConfig: buildDirectThinkingConfig(modelName)
-    };
+    const baseGenConfig = { ...(payload && payload.generationConfig ? payload.generationConfig : {}) };
+    const thinkingCfg = buildDirectThinkingConfig(modelName);
+    if (thinkingCfg) {
+      baseGenConfig.thinkingConfig = thinkingCfg;
+    } else {
+      delete baseGenConfig.thinkingConfig;
+    }
     const res = await fetchDirectGeminiWithThinkingFallback(
       url,
-      { ...payload, generationConfig: nextGenConfig },
+      { ...payload, generationConfig: baseGenConfig },
       signal
     );
     if (res.ok) {
@@ -728,6 +747,7 @@ async function requestVodSegmentSubtitle({
     };
     const res = await fetchDirectGeminiWithModelFallback({
       primaryModel: modelName,
+      fallbackList: CLIENT_VOD_MODEL_FALLBACKS,
       endpointSuffix: `generateContent?key=${encodeURIComponent(personalKey)}`,
       payload,
       signal

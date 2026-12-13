@@ -9,11 +9,30 @@ const DEFAULT_TRANSLATE_MODEL = 'gemini-3.8-flash';
 const TRANSLATE_MODEL_FALLBACKS = [
   'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-lite',
   'gemini-3.6-flash',
   'gemini-2.5-flash',
+  'gemini-2.0-flash',
+  'gemini-2.0-flash-lite',
+  'gemma-3-27b-it',
+  'gemma-3-12b-it',
+  'gemini-4-hydrogen'
+];
+const VOD_MODEL_FALLBACKS = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-2.5-flash',
+  'gemini-2.0-flash',
   'gemini-4-hydrogen'
 ];
 const FALLBACK_UPSTREAM_STATUSES = new Set([400, 403, 404, 429, 500, 502, 503, 504]);
+const modelCooldownMap = new Map();
+
+export function resetModelCooldowns() {
+  modelCooldownMap.clear();
+}
 const DEFAULT_ALLOWED_ORIGINS = 'https://yucc28.github.io,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8787,http://127.0.0.1:8787';
 
 const LANG_TO_BCP47 = {
@@ -288,7 +307,9 @@ export function parseVodSegmentsJson(rawText, durationSec = 10) {
 }
 
 function buildThinkingConfigForModel(modelName) {
-  return /^gemini-4-/i.test(String(modelName || ''))
+  const name = String(modelName || '');
+  if (/^gemma-/i.test(name)) return null;
+  return /^gemini-4-/i.test(name)
     ? { thinkingLevel: 'LOW' }
     : { thinkingBudget: 0 };
 }
@@ -318,33 +339,57 @@ async function callGeminiWithThinkingFallback(url, apiKey, payload, signal) {
   return res;
 }
 
-async function callGeminiWithModelFallback({ primaryModel, endpointSuffix, apiKey, payload, signal }) {
-  const candidates = Array.from(new Set(
-    [primaryModel, ...TRANSLATE_MODEL_FALLBACKS].map(m => String(m || '').trim()).filter(Boolean)
+async function callGeminiWithModelFallback({ primaryModel, fallbackList = TRANSLATE_MODEL_FALLBACKS, endpointSuffix, apiKey, payload, signal }) {
+  const allCandidates = Array.from(new Set(
+    [primaryModel, ...fallbackList].map(m => String(m || '').trim()).filter(Boolean)
   ));
+  const now = Date.now();
+  const activeCandidates = allCandidates.filter(m => (modelCooldownMap.get(m) || 0) <= now);
+  const candidates = activeCandidates.length > 0 ? activeCandidates : allCandidates;
+
   let lastRes = null;
+  let lastModel = candidates[0] || primaryModel;
   let rateLimitedRes = null;
+  let rateLimitedModel = lastModel;
+  const attempts = [];
+
   for (const modelName of candidates) {
     if (signal && signal.aborted) break;
     const url = `${GEMINI_API_BASE}v1beta/models/${encodeURIComponent(modelName)}:${endpointSuffix}`;
-    const nextGenConfig = {
-      ...(payload && payload.generationConfig ? payload.generationConfig : {}),
-      thinkingConfig: buildThinkingConfigForModel(modelName)
-    };
-    const modelPayload = { ...payload, generationConfig: nextGenConfig };
-    const res = await callGeminiWithThinkingFallback(url, apiKey, modelPayload, signal);
-    if (res.ok) {
-      return res;
+    const baseGenConfig = { ...(payload && payload.generationConfig ? payload.generationConfig : {}) };
+    const thinkingCfg = buildThinkingConfigForModel(modelName);
+    if (thinkingCfg) {
+      baseGenConfig.thinkingConfig = thinkingCfg;
+    } else {
+      delete baseGenConfig.thinkingConfig;
     }
-    if (res.status === 429 && !rateLimitedRes) {
-      rateLimitedRes = res;
+    const modelPayload = { ...payload, generationConfig: baseGenConfig };
+    const res = await callGeminiWithThinkingFallback(url, apiKey, modelPayload, signal);
+    attempts.push(`${modelName}:${res.status}`);
+    if (res.ok) {
+      modelCooldownMap.delete(modelName);
+      return { res, model: modelName, attempts };
+    }
+    if (res.status === 404) {
+      modelCooldownMap.set(modelName, Date.now() + 10 * 60 * 1000);
+    } else if (res.status === 429) {
+      modelCooldownMap.set(modelName, Date.now() + 60 * 1000);
+      if (!rateLimitedRes) {
+        rateLimitedRes = res;
+        rateLimitedModel = modelName;
+      }
+    } else if (res.status === 400 || res.status === 403) {
+      modelCooldownMap.set(modelName, Date.now() + 5 * 60 * 1000);
     }
     lastRes = res;
+    lastModel = modelName;
     if (!FALLBACK_UPSTREAM_STATUSES.has(res.status)) {
-      return res;
+      return { res, model: modelName, attempts };
     }
   }
-  return rateLimitedRes || lastRes;
+  return rateLimitedRes
+    ? { res: rateLimitedRes, model: rateLimitedModel, attempts }
+    : { res: lastRes, model: lastModel, attempts };
 }
 
 function extractPartsText(parts) {
@@ -371,12 +416,33 @@ async function readSafeUpstreamDetail(res) {
 async function handleHealth(request, env, corsHeaders) {
   const liveModel = (env && env.GEMINI_LIVE_MODEL) || DEFAULT_LIVE_MODEL;
   const translateModel = (env && env.GEMINI_TRANSLATE_MODEL) || DEFAULT_TRANSLATE_MODEL;
-  return jsonResponse({
+  const payload = {
     ok: true,
     cloudReady: Boolean(env && env.GEMINI_API_KEY),
     liveModel,
     translateModel
-  }, 200, corsHeaders);
+  };
+  const reqUrl = new URL(request.url);
+  if (reqUrl.searchParams.get('models') === '1' && env && env.GEMINI_API_KEY && isOriginPermitted(request, env)) {
+    try {
+      const mRes = await fetch(`${GEMINI_API_BASE}v1beta/models?pageSize=100`, {
+        method: 'GET',
+        headers: { 'x-goog-api-key': env.GEMINI_API_KEY }
+      });
+      if (mRes.ok) {
+        const mData = await mRes.json();
+        payload.availableModels = (mData.models || [])
+          .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+          .map(m => String(m.name || '').replace(/^models\//, ''))
+          .filter(Boolean);
+      } else {
+        payload.modelsStatus = mRes.status;
+      }
+    } catch (e) {
+      payload.modelsStatus = 502;
+    }
+  }
+  return jsonResponse(payload, 200, corsHeaders);
 }
 
 async function handleLiveToken(request, env, corsHeaders) {
@@ -565,20 +631,26 @@ async function handleTranslateStream(request, env, corsHeaders) {
     }
   };
 
-  const upstreamRes = await callGeminiWithModelFallback({
+  const { res: upstreamRes, model: usedModel, attempts } = await callGeminiWithModelFallback({
     primaryModel: translateModel,
+    fallbackList: TRANSLATE_MODEL_FALLBACKS,
     endpointSuffix: 'streamGenerateContent?alt=sse',
     apiKey: env.GEMINI_API_KEY,
     payload,
     signal: request.signal
   });
   if (upstreamRes.status === 429) {
-    return jsonResponse({ ok: false, rateLimited: true, backoffMs: 8000 }, 429, corsHeaders);
+    const detail = await readSafeUpstreamDetail(upstreamRes);
+    return jsonResponse(
+      { ok: false, rateLimited: true, backoffMs: 8000, attempts, ...(detail ? { detail } : {}) },
+      429,
+      corsHeaders
+    );
   }
   if (!upstreamRes.ok || !upstreamRes.body) {
     const detail = await readSafeUpstreamDetail(upstreamRes);
     return jsonResponse(
-      { ok: false, error: `翻譯請求失敗 (${upstreamRes.status})`, ...(detail ? { detail } : {}) },
+      { ok: false, error: `翻譯請求失敗 (${upstreamRes.status})`, attempts, ...(detail ? { detail } : {}) },
       upstreamRes.status || 502,
       corsHeaders
     );
@@ -650,6 +722,7 @@ async function handleTranslateStream(request, env, corsHeaders) {
     headers: {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
+      'X-LiveSub-Model': usedModel || translateModel,
       ...corsHeaders
     }
   });
@@ -687,24 +760,26 @@ async function handleTranslateUnary(request, env, corsHeaders) {
     }
   };
 
-  const res = await callGeminiWithModelFallback({
+  const { res, model: usedModel, attempts } = await callGeminiWithModelFallback({
     primaryModel: translateModel,
+    fallbackList: TRANSLATE_MODEL_FALLBACKS,
     endpointSuffix: 'generateContent',
     apiKey: env.GEMINI_API_KEY,
     payload,
     signal: request.signal
   });
   if (res.status === 429) {
-    return jsonResponse({ ok: false, rateLimited: true, backoffMs: 8000 }, 429, corsHeaders);
+    const detail = await readSafeUpstreamDetail(res);
+    return jsonResponse({ ok: false, rateLimited: true, backoffMs: 8000, attempts, ...(detail ? { detail } : {}) }, 429, corsHeaders);
   }
   if (!res.ok) {
     const detail = await readSafeUpstreamDetail(res);
-    return jsonResponse({ ok: false, error: `翻譯失敗 (${res.status})`, ...(detail ? { detail } : {}) }, res.status, corsHeaders);
+    return jsonResponse({ ok: false, error: `翻譯失敗 (${res.status})`, attempts, ...(detail ? { detail } : {}) }, res.status, corsHeaders);
   }
 
   const data = await res.json();
   const translated = extractPartsText(data?.candidates?.[0]?.content?.parts).trim();
-  return jsonResponse({ ok: true, translated }, 200, corsHeaders);
+  return jsonResponse({ ok: true, translated, model: usedModel }, 200, corsHeaders);
 }
 
 async function handleVodChunk(request, env, corsHeaders) {
@@ -747,25 +822,27 @@ async function handleVodChunk(request, env, corsHeaders) {
     }
   };
 
-  const res = await callGeminiWithModelFallback({
+  const { res, model: usedModel, attempts } = await callGeminiWithModelFallback({
     primaryModel: translateModel,
+    fallbackList: VOD_MODEL_FALLBACKS,
     endpointSuffix: 'generateContent',
     apiKey: env.GEMINI_API_KEY,
     payload,
     signal: request.signal
   });
   if (res.status === 429) {
-    return jsonResponse({ ok: false, rateLimited: true, backoffMs: 12000 }, 429, corsHeaders);
+    const detail = await readSafeUpstreamDetail(res);
+    return jsonResponse({ ok: false, rateLimited: true, backoffMs: 12000, attempts, ...(detail ? { detail } : {}) }, 429, corsHeaders);
   }
   if (!res.ok) {
     const detail = await readSafeUpstreamDetail(res);
-    return jsonResponse({ ok: false, error: `VOD 轉錄失敗 (${res.status})`, ...(detail ? { detail } : {}) }, res.status, corsHeaders);
+    return jsonResponse({ ok: false, error: `VOD 轉錄失敗 (${res.status})`, attempts, ...(detail ? { detail } : {}) }, res.status, corsHeaders);
   }
 
   const data = await res.json();
   const rawText = extractPartsText(data?.candidates?.[0]?.content?.parts);
   const segments = parseVodSegmentsJson(rawText, durationSec);
-  return jsonResponse({ ok: true, segments }, 200, corsHeaders);
+  return jsonResponse({ ok: true, segments, model: usedModel }, 200, corsHeaders);
 }
 
 export default {
