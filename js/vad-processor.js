@@ -392,20 +392,23 @@
 
         // Evaluate 32 ms (512-sample) sub-frames inside the 100 ms chunk
         let maxVocalPct = 0;
+        let maxTotalRms = 0;
         let anySpeech = false;
         for (let off = 0; off < float16k.length; off += 512) {
           const sub = float16k.subarray(off, Math.min(float16k.length, off + 512));
           if (sub.length < 160) break;
           const res = analyzePcmFrame(this.vadState, sub);
           if (res.vocalPct > maxVocalPct) maxVocalPct = res.vocalPct;
+          if (res.totalRms > maxTotalRms) maxTotalRms = res.totalRms;
           if (res.isSpeech) anySpeech = true;
         }
+        const hasAudio = anySpeech || maxTotalRms >= 0.004;
 
         let speechStarted = false;
         let speechEnded = false;
         let preRollBuffers = null;
 
-        if (anySpeech) {
+        if (hasAudio) {
           if (!this.isSpeechActive) {
             this.isSpeechActive = true;
             this.activeFrames = 0;
@@ -439,7 +442,7 @@
           }
         }
 
-        const isSpeech = this.isSpeechActive || speechEnded;
+        const shouldStream = this.isSpeechActive || speechEnded;
         const transferables = [int16.buffer];
         if (preRollBuffers) {
           for (let i = 0; i < preRollBuffers.length; i++) {
@@ -453,7 +456,8 @@
             pcmBuffer: int16.buffer,
             preRollBuffers,
             vocalPct: maxVocalPct,
-            isSpeech,
+            isSpeech: anySpeech || this.isSpeechActive,
+            hasAudio: shouldStream,
             speechStarted,
             speechEnded
           },
