@@ -5,7 +5,14 @@
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/';
 const DEFAULT_LIVE_MODEL = 'gemini-transcribe-live-1';
-const DEFAULT_TRANSLATE_MODEL = 'gemini-2.5-flash';
+const DEFAULT_TRANSLATE_MODEL = 'gemini-4-hydrogen';
+const TRANSLATE_MODEL_FALLBACKS = [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash'
+];
 const DEFAULT_ALLOWED_ORIGINS = 'https://yucc28.github.io,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8787,http://127.0.0.1:8787';
 
 const LANG_TO_BCP47 = {
@@ -279,6 +286,12 @@ export function parseVodSegmentsJson(rawText, durationSec = 10) {
   }
 }
 
+function buildThinkingConfigForModel(modelName) {
+  return /^gemini-4-/i.test(String(modelName || ''))
+    ? { thinkingLevel: 'LOW' }
+    : { thinkingBudget: 0 };
+}
+
 async function callGeminiWithThinkingFallback(url, apiKey, payload, signal) {
   const doFetch = (bodyObj) => fetch(url, {
     method: 'POST',
@@ -302,6 +315,27 @@ async function callGeminiWithThinkingFallback(url, apiKey, payload, signal) {
     res = await doFetch({ ...payload, generationConfig: cloneConfig });
   }
   return res;
+}
+
+async function callGeminiWithModelFallback({ primaryModel, endpointSuffix, apiKey, payload, signal }) {
+  const candidates = Array.from(new Set(
+    [primaryModel, ...TRANSLATE_MODEL_FALLBACKS].map(m => String(m || '').trim()).filter(Boolean)
+  ));
+  let lastRes = null;
+  for (const modelName of candidates) {
+    const url = `${GEMINI_API_BASE}v1beta/models/${encodeURIComponent(modelName)}:${endpointSuffix}`;
+    const nextGenConfig = {
+      ...(payload && payload.generationConfig ? payload.generationConfig : {}),
+      thinkingConfig: buildThinkingConfigForModel(modelName)
+    };
+    const modelPayload = { ...payload, generationConfig: nextGenConfig };
+    const res = await callGeminiWithThinkingFallback(url, apiKey, modelPayload, signal);
+    if (res.status !== 404) {
+      return res;
+    }
+    lastRes = res;
+  }
+  return lastRes;
 }
 
 async function handleHealth(request, env, corsHeaders) {
@@ -494,16 +528,20 @@ async function handleTranslateStream(request, env, corsHeaders) {
     prevLines: body.prevLines || []
   });
 
-  const url = `${GEMINI_API_BASE}v1beta/models/${encodeURIComponent(translateModel)}:streamGenerateContent?alt=sse`;
   const payload = {
     contents: [{ parts: [{ text: prompt }] }],
     generationConfig: {
-      temperature: 0.2,
-      thinkingConfig: { thinkingBudget: 0 }
+      temperature: 0.2
     }
   };
 
-  const upstreamRes = await callGeminiWithThinkingFallback(url, env.GEMINI_API_KEY, payload, request.signal);
+  const upstreamRes = await callGeminiWithModelFallback({
+    primaryModel: translateModel,
+    endpointSuffix: 'streamGenerateContent?alt=sse',
+    apiKey: env.GEMINI_API_KEY,
+    payload,
+    signal: request.signal
+  });
   if (upstreamRes.status === 429) {
     return jsonResponse({ ok: false, rateLimited: true, backoffMs: 8000 }, 429, corsHeaders);
   }
@@ -615,16 +653,20 @@ async function handleTranslateUnary(request, env, corsHeaders) {
     prevLines: body.prevLines || []
   });
 
-  const url = `${GEMINI_API_BASE}v1beta/models/${encodeURIComponent(translateModel)}:generateContent`;
   const payload = {
     contents: [{ parts: [{ text: prompt }] }],
     generationConfig: {
-      temperature: 0.2,
-      thinkingConfig: { thinkingBudget: 0 }
+      temperature: 0.2
     }
   };
 
-  const res = await callGeminiWithThinkingFallback(url, env.GEMINI_API_KEY, payload, request.signal);
+  const res = await callGeminiWithModelFallback({
+    primaryModel: translateModel,
+    endpointSuffix: 'generateContent',
+    apiKey: env.GEMINI_API_KEY,
+    payload,
+    signal: request.signal
+  });
   if (res.status === 429) {
     return jsonResponse({ ok: false, rateLimited: true, backoffMs: 8000 }, 429, corsHeaders);
   }
@@ -664,7 +706,6 @@ async function handleVodChunk(request, env, corsHeaders) {
     prevLines: body.prevLines || []
   });
 
-  const url = `${GEMINI_API_BASE}v1beta/models/${encodeURIComponent(translateModel)}:generateContent`;
   const payload = {
     contents: [{
       parts: [
@@ -674,12 +715,17 @@ async function handleVodChunk(request, env, corsHeaders) {
     }],
     generationConfig: {
       temperature: 0.2,
-      responseMimeType: 'application/json',
-      thinkingConfig: { thinkingBudget: 0 }
+      responseMimeType: 'application/json'
     }
   };
 
-  const res = await callGeminiWithThinkingFallback(url, env.GEMINI_API_KEY, payload, request.signal);
+  const res = await callGeminiWithModelFallback({
+    primaryModel: translateModel,
+    endpointSuffix: 'generateContent',
+    apiKey: env.GEMINI_API_KEY,
+    payload,
+    signal: request.signal
+  });
   if (res.status === 429) {
     return jsonResponse({ ok: false, rateLimited: true, backoffMs: 12000 }, 429, corsHeaders);
   }

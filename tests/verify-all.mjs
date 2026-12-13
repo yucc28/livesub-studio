@@ -376,4 +376,52 @@ test('Worker /api/live-token prefers v1alpha first and client thinkingConfig 400
   }
 });
 
+test('Worker /api/translate-stream defaults to gemini-4-hydrogen and falls back cleanly on 404', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const healthRes = await worker.fetch(
+      new Request('http://localhost/api/health', { method: 'GET' }),
+      { GEMINI_API_KEY: 'mock-key', ALLOWED_ORIGINS: '*' },
+      {}
+    );
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.translateModel, 'gemini-4-hydrogen');
+
+    const attempts = [];
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      const parsedBody = JSON.parse(init.body);
+      attempts.push({ url: urlStr, thinkingConfig: parsedBody?.generationConfig?.thinkingConfig });
+      if (urlStr.includes('gemini-4-hydrogen')) {
+        return new Response(JSON.stringify({ error: { code: 404, message: 'model not found' } }), { status: 404 });
+      }
+      if (urlStr.includes('gemini-3.8-flash')) {
+        const sse = 'data: {"candidates":[{"content":{"parts":[{"text":"大家好"}]}}]}\n\ndata: [DONE]\n\n';
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const streamRes = await worker.fetch(
+      new Request('http://localhost/api/translate-stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '안녕하세요', lang: 'KO' })
+      }),
+      { GEMINI_API_KEY: 'mock-key', ALLOWED_ORIGINS: '*' },
+      {}
+    );
+    assert.equal(streamRes.status, 200);
+    const sseText = await streamRes.text();
+    assert.ok(sseText.includes('大家好'));
+    assert.equal(attempts.length, 2);
+    assert.ok(attempts[0].url.includes('gemini-4-hydrogen'));
+    assert.deepEqual(attempts[0].thinkingConfig, { thinkingLevel: 'LOW' });
+    assert.ok(attempts[1].url.includes('gemini-3.8-flash'));
+    assert.deepEqual(attempts[1].thinkingConfig, { thinkingBudget: 0 });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 
