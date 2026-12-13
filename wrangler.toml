@@ -4,10 +4,10 @@ compatibility_date = "2026-12-01"
 
 [vars]
 GEMINI_LIVE_MODEL = "gemini-transcribe-live-1"
-GEMINI_TRANSLATE_MODEL = "gemini-2.5-flash"
+GEMINI_TRANSLATE_MODEL = "gemini-4-hydrogen"
 ALLOWED_ORIGINS = "https://yucc28.github.io,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8787,http://127.0.0.1:8787"
 
 [previews.vars]
 GEMINI_LIVE_MODEL = "gemini-transcribe-live-1"
-GEMINI_TRANSLATE_MODEL = "gemini-2.5-flash"
+GEMINI_TRANSLATE_MODEL = "gemini-4-hydrogen"
 ALLOWED_ORIGINS = "https://yucc28.github.io,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8787,http://127.0.0.1:8787"

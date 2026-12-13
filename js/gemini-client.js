@@ -57,7 +57,7 @@ async function probeCloudBackend() {
       offline: false,
       baseUrl: base,
       liveModel: data.liveModel || 'gemini-transcribe-live-1',
-      translateModel: data.translateModel || 'gemini-2.5-flash'
+      translateModel: data.translateModel || 'gemini-4-hydrogen'
     };
   } catch (e) {
     return { cloudReady: false, offline: true, baseUrl: base };
@@ -446,6 +446,44 @@ async function fetchDirectGeminiWithThinkingFallback(url, payload, signal) {
   return res;
 }
 
+const CLIENT_TRANSLATE_MODEL_FALLBACKS = [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash'
+];
+
+function buildDirectThinkingConfig(modelName) {
+  return /^gemini-4-/i.test(String(modelName || ''))
+    ? { thinkingLevel: 'LOW' }
+    : { thinkingBudget: 0 };
+}
+
+async function fetchDirectGeminiWithModelFallback({ primaryModel, endpointSuffix, payload, signal }) {
+  const candidates = Array.from(new Set(
+    [primaryModel, ...CLIENT_TRANSLATE_MODEL_FALLBACKS].map(m => String(m || '').trim()).filter(Boolean)
+  ));
+  let lastRes = null;
+  for (const modelName of candidates) {
+    const url = `${GEMINI_REST_BASE}${encodeURIComponent(modelName)}:${endpointSuffix}`;
+    const nextGenConfig = {
+      ...(payload && payload.generationConfig ? payload.generationConfig : {}),
+      thinkingConfig: buildDirectThinkingConfig(modelName)
+    };
+    const res = await fetchDirectGeminiWithThinkingFallback(
+      url,
+      { ...payload, generationConfig: nextGenConfig },
+      signal
+    );
+    if (res.status !== 404) {
+      return res;
+    }
+    lastRes = res;
+  }
+  return lastRes;
+}
+
 function buildDirectTranslatePrompt(text, lang, glossary, prevLines) {
   const glossaryList = (glossary || [])
     .filter(g => g.enabled !== false && (g.src || g.source) && (g.tgt || g.target))
@@ -551,17 +589,20 @@ async function streamTranslateText({
   }
 
   if (personalKey && personalKey.length > 10) {
-    const modelName = model || 'gemini-2.5-flash';
-    const url = `${GEMINI_REST_BASE}${encodeURIComponent(modelName)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(personalKey)}`;
+    const modelName = model || 'gemini-4-hydrogen';
     const prompt = buildDirectTranslatePrompt(cleanText, lang, glossary, prevLines);
     const body = {
       contents: [{ parts: [{ text: prompt }] }],
       generationConfig: {
-        temperature: 0.2,
-        thinkingConfig: { thinkingBudget: 0 }
+        temperature: 0.2
       }
     };
-    const res = await fetchDirectGeminiWithThinkingFallback(url, body, signal);
+    const res = await fetchDirectGeminiWithModelFallback({
+      primaryModel: modelName,
+      endpointSuffix: `streamGenerateContent?alt=sse&key=${encodeURIComponent(personalKey)}`,
+      payload: body,
+      signal
+    });
     if (res.status === 429) {
       return { ok: false, rateLimited: true, backoffMs: 12000 };
     }
@@ -663,8 +704,7 @@ async function requestVodSegmentSubtitle({
     const dur = Math.max(1, Number(durationSec) || 10);
     const prompt = `你是追星直播回放字幕師。音訊約 ${dur.toFixed(1)} 秒，語言：${lang || 'KO'}。\n專有名詞對照：${activeGlossary || '無'}\n前文脈絡：${prevCtx || '無'}\n若無清晰人聲請回傳 {"segments":[]}。否則依句子分段回傳嚴格 JSON：{"segments":[{"offsetSec":0,"endOffsetSec":4.5,"original":"原文","translated":"台灣繁體中文"}]}`;
 
-    const modelName = model || 'gemini-2.5-flash';
-    const url = `${GEMINI_REST_BASE}${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(personalKey)}`;
+    const modelName = model || 'gemini-4-hydrogen';
     const payload = {
       contents: [{
         parts: [
@@ -674,11 +714,15 @@ async function requestVodSegmentSubtitle({
       }],
       generationConfig: {
         temperature: 0.2,
-        responseMimeType: 'application/json',
-        thinkingConfig: { thinkingBudget: 0 }
+        responseMimeType: 'application/json'
       }
     };
-    const res = await fetchDirectGeminiWithThinkingFallback(url, payload, signal);
+    const res = await fetchDirectGeminiWithModelFallback({
+      primaryModel: modelName,
+      endpointSuffix: `generateContent?key=${encodeURIComponent(personalKey)}`,
+      payload,
+      signal
+    });
 
     if (res.status === 429) {
       return { ok: false, rateLimited: true, backoffMs: 15000 };
