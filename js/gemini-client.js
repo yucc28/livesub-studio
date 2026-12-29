@@ -146,8 +146,11 @@ class GeminiLiveSession {
     this.isSpeechActive = false;
     this.activeTurnStartedAt = 0;
     this.lastInterimText = '';
+    this.committedPrefix = '';
     this.lastCommittedFinalText = '';
     this.lastCommittedAt = 0;
+    this.lastServerTranscriptAt = 0;
+    this.lastActiveSpeechSentAt = 0;
     this.activityEndCommitTimer = null;
     this.idleCommitTimer = null;
     this.connectionMode = 'cloud';
@@ -366,36 +369,86 @@ class GeminiLiveSession {
     }
   }
 
-  commitFinalOnce(rawText) {
+  stripCommittedPrefix(text) {
+    const clean = String(text || '').trim();
+    if (!this.committedPrefix) return clean;
+    if (clean.startsWith(this.committedPrefix)) {
+      return clean.slice(this.committedPrefix.length).trim();
+    }
+    this.committedPrefix = '';
+    return clean;
+  }
+
+  commitFinalOnce(rawText, resetTurnPrefix = true) {
     const clean = String(rawText || '').trim();
     if (!clean) return;
     const now = Date.now();
     this.clearCommitTimers();
     if (clean === this.lastCommittedFinalText && now - this.lastCommittedAt < 2500) {
-      this.lastInterimText = '';
+      if (resetTurnPrefix) {
+        this.lastInterimText = '';
+        this.committedPrefix = '';
+      }
       return;
     }
     const startedAt = this.activeTurnStartedAt || now;
     this.lastCommittedFinalText = clean;
     this.lastCommittedAt = now;
-    this.lastInterimText = '';
-    this.activeTurnStartedAt = 0;
+    if (resetTurnPrefix) {
+      this.lastInterimText = '';
+      this.committedPrefix = '';
+      this.activeTurnStartedAt = 0;
+    } else {
+      this.activeTurnStartedAt = now;
+    }
     this.onFinal(clean, startedAt);
   }
 
-  scheduleIdleCommit(clean) {
+  scheduleIdleCommit(cleanTail) {
     if (this.idleCommitTimer) {
       clearTimeout(this.idleCommitTimer);
       this.idleCommitTimer = null;
     }
-    const hasSentenceEnd = /[.!?。！？]$/.test(clean);
-    const delayMs = (hasSentenceEnd && clean.length >= 16) ? 1400 : 2400;
+    const hasSentenceEnd = /[.!?。！？]$/.test(cleanTail);
+    const delayMs = hasSentenceEnd ? 900 : 1600;
     this.idleCommitTimer = setTimeout(() => {
       this.idleCommitTimer = null;
-      if (!this.closedByUser && this.lastInterimText) {
-        this.commitFinalOnce(this.lastInterimText);
+      const tail = this.stripCommittedPrefix(this.lastInterimText);
+      if (!this.closedByUser && tail) {
+        this.committedPrefix = this.lastInterimText;
+        this.commitFinalOnce(tail, false);
       }
     }, delayMs);
+  }
+
+  maybeCommitCompletedClause(fullInterim) {
+    const tail = this.stripCommittedPrefix(fullInterim);
+    if (tail.length < 18) return tail;
+    // If a complete sentence ended AND new words have started after it, commit the completed sentence immediately
+    const match = tail.match(/^(.+?[.!?。！？])\s+(.+)$/);
+    if (match && match[1].trim().length >= 8) {
+      const doneSentence = match[1].trim();
+      const idx = fullInterim.indexOf(doneSentence, this.committedPrefix.length);
+      if (idx !== -1) {
+        this.committedPrefix = fullInterim.slice(0, idx + doneSentence.length).trim();
+        this.commitFinalOnce(doneSentence, false);
+        return this.stripCommittedPrefix(fullInterim);
+      }
+    }
+    // Soft length boundary for continuous speech with no punctuation (>= 48 chars at word boundary)
+    if (tail.length >= 48) {
+      const splitAt = tail.lastIndexOf(' ', 44);
+      if (splitAt >= 20) {
+        const chunk = tail.slice(0, splitAt).trim();
+        const idx = fullInterim.indexOf(chunk, this.committedPrefix.length);
+        if (idx !== -1) {
+          this.committedPrefix = fullInterim.slice(0, idx + chunk.length).trim();
+          this.commitFinalOnce(chunk, false);
+          return this.stripCommittedPrefix(fullInterim);
+        }
+      }
+    }
+    return tail;
   }
 
   handleServerMessage(msg) {
@@ -420,19 +473,25 @@ class GeminiLiveSession {
 
     const interim = sc.interimInputTranscription || sc.interim_input_transcription;
     if (interim && typeof interim.text === 'string' && interim.text.trim()) {
+      this.lastServerTranscriptAt = Date.now();
       const clean = interim.text.trim();
+      // Only update & reset idle timer when text ACTUALLY changes; ignore identical 250ms server repeats
       if (clean !== this.lastInterimText) {
         this.lastInterimText = clean;
         if (!this.activeTurnStartedAt) {
           this.activeTurnStartedAt = Date.now();
         }
-        this.onInterim(clean, this.activeTurnStartedAt);
+        const remainingTail = this.maybeCommitCompletedClause(clean);
+        if (remainingTail) {
+          this.onInterim(remainingTail, this.activeTurnStartedAt);
+          this.scheduleIdleCommit(remainingTail);
+        }
       }
-      this.scheduleIdleCommit(clean);
     }
 
     const finalInput = sc.inputTranscription || sc.input_transcription;
     if (finalInput && typeof finalInput.text === 'string' && finalInput.text.trim()) {
+      this.lastServerTranscriptAt = Date.now();
       const cleanFinal = finalInput.text.trim();
       if (finalInput.finished === false) {
         if (cleanFinal !== this.lastInterimText) {
@@ -440,12 +499,23 @@ class GeminiLiveSession {
           if (!this.activeTurnStartedAt) {
             this.activeTurnStartedAt = Date.now();
           }
-          this.onInterim(cleanFinal, this.activeTurnStartedAt);
+          const remainingTail = this.maybeCommitCompletedClause(cleanFinal);
+          if (remainingTail) {
+            this.onInterim(remainingTail, this.activeTurnStartedAt);
+            this.scheduleIdleCommit(remainingTail);
+          }
         }
-        this.scheduleIdleCommit(cleanFinal);
         return;
       }
-      this.commitFinalOnce(cleanFinal);
+      const remaining = this.stripCommittedPrefix(cleanFinal);
+      if (remaining) {
+        this.commitFinalOnce(remaining, true);
+      } else {
+        this.clearCommitTimers();
+        this.lastInterimText = '';
+        this.committedPrefix = '';
+        this.activeTurnStartedAt = 0;
+      }
       return;
     }
 
@@ -457,15 +527,31 @@ class GeminiLiveSession {
     if (utteranceEnded && this.lastInterimText && !this.activityEndCommitTimer) {
       this.activityEndCommitTimer = setTimeout(() => {
         this.activityEndCommitTimer = null;
-        if (!this.closedByUser && this.lastInterimText) {
-          this.commitFinalOnce(this.lastInterimText);
+        const remaining = this.stripCommittedPrefix(this.lastInterimText);
+        if (!this.closedByUser && remaining) {
+          this.commitFinalOnce(remaining, true);
+        } else {
+          this.lastInterimText = '';
+          this.committedPrefix = '';
         }
       }, 150);
     }
   }
 
-  sendPcm16Chunk(arrayBuffer) {
+  sendPcm16Chunk(arrayBuffer, hasActiveSpeech = false) {
     if (!this.activeWs || this.activeWs.readyState !== 1) return;
+    const now = Date.now();
+    if (hasActiveSpeech) {
+      if (!this.lastActiveSpeechSentAt) this.lastActiveSpeechSentAt = now;
+      // Watchdog: if active speech is sent continuously for 18s with zero upstream transcripts, rotate socket
+      const lastActivity = Math.max(this.lastServerTranscriptAt || 0, this.lastCommittedAt || 0);
+      if (lastActivity > 0 && now - lastActivity > 18000 && now - this.lastActiveSpeechSentAt > 18000) {
+        this.lastActiveSpeechSentAt = now;
+        this.lastServerTranscriptAt = now;
+        this.rotateSession().catch(() => {});
+        return;
+      }
+    }
     const base64 = arrayBufferToBase64(arrayBuffer);
     this.activeWs.send(JSON.stringify({
       realtimeInput: {

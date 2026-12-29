@@ -608,6 +608,14 @@ test('GeminiLiveSession commits utterance on ACTIVITY_END when inputTranscriptio
   session.handleServerMessage({ serverContent: { speechState: 'NON_SPEECH' }, voiceActivity: { type: 'ACTIVITY_END' } });
   await new Promise(r => setTimeout(r, 220));
   assert.deepEqual(finals, ['Hello everyone.', 'Second sentence works.']);
+
+  // Sentence 3: continuous multi-sentence interim commits completed clause immediately without waiting for ACTIVITY_END
+  session.handleServerMessage({ serverContent: { interimInputTranscription: { text: '너무 피곤해져요. 나중 되면 아예 그냥 잘하기 전에' } } });
+  assert.equal(finals[2], '너무 피곤해져요.');
+  // Repeated identical interim every 250ms must NOT reset idle commit timer
+  session.handleServerMessage({ serverContent: { interimInputTranscription: { text: '너무 피곤해져요. 나중 되면 아예 그냥 잘하기 전에' } } });
+  session.handleServerMessage({ serverContent: { inputTranscription: { text: '너무 피곤해져요. 나중 되면 아예 그냥 잘하기 전에' } } });
+  assert.equal(finals[3], '나중 되면 아예 그냥 잘하기 전에');
   session.close();
 });
 
