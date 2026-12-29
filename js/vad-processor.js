@@ -428,13 +428,6 @@
           }
         }
 
-        if (this.isSpeechActive && this.activeFrames >= this.maxActiveFrames) {
-          speechEnded = true;
-          this.isSpeechActive = false;
-          this.hangoverFrames = 0;
-          this.activeFrames = 0;
-        }
-
         if (!this.isSpeechActive && !speechEnded) {
           this.preRollQueue.push(int16.buffer.slice(0));
           if (this.preRollQueue.length > this.maxPreRoll) {

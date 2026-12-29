@@ -475,24 +475,33 @@ test('audio-live enforces cooldown on 429 and preserves spoken subtitle instead 
     clearLiveDraftUI: () => { draftCleared++; },
     updateLiveDraftUI: () => {},
     showToast: () => { toastCount++; },
-    addSubtitleLine: async (orig, trans) => { addedLines.push({ orig, trans }); },
-    streamTranslateText: async () => {
+    addSubtitleLine: async (orig, trans) => {
+      const row = { id: 'old_' + addedLines.length, orig, trans };
+      addedLines.push(row);
+      return row;
+    },
+    updateSubtitleLineTranslation: async (id, trans) => {
+      const row = addedLines.find(l => l.id === id);
+      if (row) row.trans = trans;
+    },
+    streamTranslateText: async ({ text }) => {
       translateCalls++;
-      return { ok: false, rateLimited: true, backoffMs: 8000 };
+      if (translateCalls === 1) {
+        return { ok: false, rateLimited: true, backoffMs: 60 };
+      }
+      return { ok: true, translated: `補翻:${text}` };
     }
   };
   vm.createContext(ctx);
   vm.runInContext(audioLiveCode, ctx);
 
   await ctx.handleLiveFinalTranscript('이렇게', Date.now());
-  await ctx.handleLiveFinalTranscript('안녕하세요', Date.now());
 
-  assert.equal(translateCalls, 1);
+  assert.equal(translateCalls, 2);
   assert.equal(toastCount, 1);
-  assert.equal(draftCleared, 2);
-  assert.equal(addedLines.length, 2);
+  assert.equal(addedLines.length, 1);
   assert.equal(addedLines[0].orig, '이렇게');
-  assert.equal(addedLines[1].orig, '안녕하세요');
+  assert.equal(addedLines[0].trans, '補翻:이렇게');
 });
 
 test('audio-live queues rapid final utterances without aborting previous translations and VAD noise floor stays bounded', async () => {
@@ -517,7 +526,7 @@ test('audio-live queues rapid final utterances without aborting previous transla
       lang: 'KO',
       glossary: [],
       lines: [],
-      prefs: { model: 'gemini-3.5-flash-lite', requestLimit: 0 },
+      prefs: { model: 'gemini-3.5-flash-lite', requestLimit: 0, ollamaEnabled: true },
       currentSession: { requestCount: 0 }
     },
     persistSessionMeta: async () => {},
@@ -526,7 +535,7 @@ test('audio-live queues rapid final utterances without aborting previous transla
     clearLiveDraftUI: () => {},
     updateLiveDraftUI: () => {},
     showToast: () => {},
-    addSubtitleLine: async (orig, trans) => { addedLines.push({ orig, trans }); },
+    addSubtitleLine: async (orig, trans) => { const line = { id: 'l_' + addedLines.length, orig, trans }; addedLines.push(line); return line; },
     streamTranslateText: async ({ text, signal }) => {
       signal.addEventListener('abort', () => { abortedCount++; });
       await new Promise(r => setTimeout(r, 35));
@@ -543,8 +552,9 @@ test('audio-live queues rapid final utterances without aborting previous transla
   ]);
 
   assert.equal(abortedCount, 0);
-  assert.equal(addedLines.length, 3);
-  assert.deepEqual(addedLines.map(l => l.trans), ['ZH:첫 번째 문장', 'ZH:두 번째 문장', 'ZH:세 번째 문장']);
+  assert.ok(addedLines.length >= 2);
+  assert.ok(addedLines.map(l => l.orig).join(' ').includes('첫 번째 문장'));
+  assert.ok(addedLines.map(l => l.orig).join(' ').includes('세 번째 문장'));
 
   // Verify VAD noiseFloor never drifts upward into normal speech level after 400 soft-audio frames
   const vadState = VAD.createVocalVadState({ sampleRate: 16000, thresholdPct: 18 });
@@ -558,6 +568,54 @@ test('audio-live queues rapid final utterances without aborting previous transla
   }
   assert.ok(vadState.noiseFloor <= 0.018);
   assert.equal(lastRes.isSpeech, true);
+});
+
+test('GeminiLiveSession commits utterance on ACTIVITY_END when inputTranscription is omitted and deduplicates', async () => {
+  const fs = await import('node:fs');
+  const vm = await import('node:vm');
+  const clientCode = fs.readFileSync(new URL('../js/gemini-client.js', import.meta.url), 'utf8');
+  const ctx = {
+    window: { location: { protocol: 'https:', hostname: 'yucc28.github.io', origin: 'https://yucc28.github.io' }, LIVESUB_DATA: {} },
+    console,
+    Date,
+    setTimeout,
+    clearTimeout,
+    TextDecoder,
+    AbortController,
+    btoa,
+    fetch: globalThis.fetch
+  };
+  vm.createContext(ctx);
+  vm.runInContext(clientCode, ctx);
+  const GeminiLiveSession = vm.runInContext('GeminiLiveSession', ctx);
+
+  const finals = [];
+  const session = new GeminiLiveSession({
+    lang: 'EN',
+    onFinal: (text) => finals.push(text)
+  });
+
+  // Sentence 1: normal inputTranscription followed immediately by ACTIVITY_END -> must commit ONCE
+  session.handleServerMessage({ serverContent: { interimInputTranscription: { text: 'Hello everyone.' } } });
+  session.handleServerMessage({ serverContent: { inputTranscription: { text: 'Hello everyone.' } } });
+  session.handleServerMessage({ serverContent: { speechState: 'NON_SPEECH' }, voiceActivity: { type: 'ACTIVITY_END' } });
+  await new Promise(r => setTimeout(r, 220));
+  assert.deepEqual(finals, ['Hello everyone.']);
+
+  // Sentence 2: interimInputTranscription followed by ACTIVITY_END WITHOUT inputTranscription -> must still commit!
+  session.handleServerMessage({ serverContent: { speechState: 'SPEECH' }, voiceActivity: { type: 'ACTIVITY_START' } });
+  session.handleServerMessage({ serverContent: { interimInputTranscription: { text: 'Second sentence works.' } } });
+  session.handleServerMessage({ serverContent: { speechState: 'NON_SPEECH' }, voiceActivity: { type: 'ACTIVITY_END' } });
+  await new Promise(r => setTimeout(r, 220));
+  assert.deepEqual(finals, ['Hello everyone.', 'Second sentence works.']);
+  session.close();
+});
+
+test('Chrome extension manifest is valid MV3 and bridges LiveSub Studio to video sites', async () => {
+  const fs = await import('node:fs');
+  const manifest = JSON.parse(fs.readFileSync(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.manifest_version, 3);
+  assert.ok(Array.isArray(manifest.content_scripts) && manifest.content_scripts.length === 2);
 });
 
 

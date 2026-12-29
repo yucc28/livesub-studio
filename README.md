@@ -15,7 +15,13 @@
 - `js/app.js`：主舞台串流草稿列、即時字幕搜尋與收藏過濾、劇院條／Document PiP 與 `.md` / `.srt` 匯出
 - `worker/src/index.js`：零相依 Cloudflare Worker（簽發短期 Token、WebSocket 中繼、SSE 串流翻譯、VOD 轉錄）
 - `wrangler.toml` / `.assetsignore`：Cloudflare Workers 靜態資源與 API 路由設定
+- `extension/`：Manifest V3 Chrome 透明字幕擴充功能（支援 Bilibili、YouTube、Twitch、Weverse、fromm 全螢幕透明滑鼠穿透疊字）
 - `tests/dev-server.mjs` / `tests/verify-all.mjs`：本機整合測試伺服器與自動化驗證套件
+
+## 選配透明疊字擴充功能與本機 Ollama 翻譯
+
+1. Chrome 透明字幕擴充功能：開啟 `chrome://extensions`，開啟右上角開發人員模式，點「載入未封裝項目」並選取本專案的 `extension` 資料夾。開啟網站開始翻譯後，影片分頁會自動疊上透明滑鼠穿透字幕並支援全螢幕。
+2. 零限流本機翻譯（TranslateGemma）：本機安裝 Ollama 並執行 `ollama pull translategemma:4b` 後，於網站「系統設定 > 進階設定」開啟本機 Ollama 翻譯即可免除 429 頻率限制（需設定 `OLLAMA_ORIGINS=https://yucc28.github.io` 放行跨網域呼叫）。
 
 ## 方式 B 部署說明：GitHub Pages 前端 ＋ Cloudflare API Worker（預設設定）
 
