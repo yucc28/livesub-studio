@@ -432,7 +432,7 @@ function handleProcessedAudioFrame(frame) {
   // Continuously stream 100ms PCM frames (including silence) so server neural VAD
   // cleanly detects ACTIVITY_END without client-side starvation or forced 12s cuts.
   if (liveSession && frame.pcmBuffer) {
-    liveSession.sendPcm16Chunk(frame.pcmBuffer);
+    liveSession.sendPcm16Chunk(frame.pcmBuffer, Boolean(frame.isSpeech || (frame.vocalPct || 0) >= 15));
   }
 
   if (frame.hasAudio || frame.isSpeech) {
