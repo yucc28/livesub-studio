@@ -30,7 +30,7 @@ let lastCloudTranslateAt = 0;
 let lastRateLimitToastAt = 0;
 let pendingFinalQueue = [];
 let finalQueueDrainPromise = null;
-const CLOUD_TRANSLATE_MIN_INTERVAL_MS = 2800;
+const CLOUD_TRANSLATE_MIN_INTERVAL_MS = 900;
 
 function notifyLiveConfigUpdated() {
   if (liveSession && state.isCapturing) {
@@ -621,9 +621,9 @@ async function drainFinalTranslationQueue() {
       }
     }
 
-    // Coalesce queued short utterances arriving during the pacing/translation window
+    // Coalesce queued short utterances only up to 85 chars so rapid speech stays under 2-3s latency
     const item = pendingFinalQueue.shift();
-    while (pendingFinalQueue.length > 0 && (item.text.length + pendingFinalQueue[0].text.length) <= 180) {
+    while (pendingFinalQueue.length > 0 && (item.text.length + pendingFinalQueue[0].text.length) <= 85) {
       const next = pendingFinalQueue.shift();
       item.text = `${item.text} ${next.text}`.trim();
       item.startedAt = Math.min(item.startedAt, next.startedAt);

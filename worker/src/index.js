@@ -24,9 +24,11 @@ const VOD_MODEL_FALLBACKS = [
 ];
 const FALLBACK_UPSTREAM_STATUSES = new Set([400, 403, 404, 429, 500, 502, 503, 504]);
 const modelCooldownMap = new Map();
+let translateRoundRobinIdx = 0;
 
 export function resetModelCooldowns() {
   modelCooldownMap.clear();
+  translateRoundRobinIdx = 0;
 }
 const DEFAULT_ALLOWED_ORIGINS = 'https://yucc28.github.io,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8787,http://127.0.0.1:8787';
 
@@ -612,7 +614,11 @@ async function handleTranslateStream(request, env, corsHeaders) {
     return jsonResponse({ ok: true, skipped: true, translated: '' }, 200, corsHeaders);
   }
 
-  const translateModel = (env.GEMINI_TRANSLATE_MODEL) || DEFAULT_TRANSLATE_MODEL;
+  const configuredModel = (env.GEMINI_TRANSLATE_MODEL) || DEFAULT_TRANSLATE_MODEL;
+  // Round-robin across the two 500-RPD / 15-RPM Flash-Lite models to double free-tier throughput to 30 RPM
+  const translateModel = (configuredModel === DEFAULT_TRANSLATE_MODEL && (translateRoundRobinIdx++ % 2 === 1))
+    ? 'gemini-3.1-flash-lite'
+    : configuredModel;
   const prompt = buildTranslatePrompt({
     text,
     lang: body.lang || 'KO',
@@ -623,7 +629,8 @@ async function handleTranslateStream(request, env, corsHeaders) {
   const payload = {
     contents: [{ parts: [{ text: prompt }] }],
     generationConfig: {
-      temperature: 0.2
+      temperature: 0.2,
+      maxOutputTokens: 160
     }
   };
 
@@ -741,7 +748,11 @@ async function handleTranslateUnary(request, env, corsHeaders) {
     return jsonResponse({ ok: true, skipped: true, translated: '' }, 200, corsHeaders);
   }
 
-  const translateModel = (env.GEMINI_TRANSLATE_MODEL) || DEFAULT_TRANSLATE_MODEL;
+  const configuredModel = (env.GEMINI_TRANSLATE_MODEL) || DEFAULT_TRANSLATE_MODEL;
+  // Round-robin across the two 500-RPD / 15-RPM Flash-Lite models to double free-tier throughput to 30 RPM
+  const translateModel = (configuredModel === DEFAULT_TRANSLATE_MODEL && (translateRoundRobinIdx++ % 2 === 1))
+    ? 'gemini-3.1-flash-lite'
+    : configuredModel;
   const prompt = buildTranslatePrompt({
     text,
     lang: body.lang || 'KO',
@@ -752,7 +763,8 @@ async function handleTranslateUnary(request, env, corsHeaders) {
   const payload = {
     contents: [{ parts: [{ text: prompt }] }],
     generationConfig: {
-      temperature: 0.2
+      temperature: 0.2,
+      maxOutputTokens: 160
     }
   };
 
