@@ -1,0 +1,56 @@
+.livesub-ext-overlay {
+  --livesub-font-size: 22px;
+  --livesub-bg-alpha: 0;
+  position: fixed;
+  left: 50%;
+  bottom: 54px;
+  transform: translateX(-50%);
+  z-index: 2147483647;
+  max-width: min(86vw, 960px);
+  padding: 10px 18px;
+  border-radius: 12px;
+  background: rgba(11, 13, 17, var(--livesub-bg-alpha));
+  text-align: center;
+  font-family: -apple-system, BlinkMacSystemFont, "Microsoft JhengHei UI", "Noto Sans TC", sans-serif;
+  transition: opacity 160ms ease-out;
+  user-select: none;
+  cursor: move;
+}
+
+.livesub-ext-overlay.locked {
+  pointer-events: none;
+  cursor: default;
+}
+
+.livesub-ext-overlay.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.livesub-ext-prev .livesub-ext-tgt {
+  font-size: calc(var(--livesub-font-size) * 0.72);
+  color: rgba(226, 232, 240, 0.72);
+  margin-bottom: 4px;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95), 0 0 2px rgba(0, 0, 0, 0.95);
+}
+
+.livesub-ext-curr .livesub-ext-tgt {
+  font-size: var(--livesub-font-size);
+  font-weight: 700;
+  line-height: 1.35;
+  color: #ffffff;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.98), 0 0 3px rgba(0, 0, 0, 0.98);
+}
+
+.livesub-ext-curr .livesub-ext-src {
+  margin-top: 4px;
+  font-size: calc(var(--livesub-font-size) * 0.62);
+  color: #cbd5e1;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
+}
+
+.livesub-ext-hl {
+  color: #99f6e4;
+  border-bottom: 2px solid #14b8a6;
+  padding: 0 2px;
+}

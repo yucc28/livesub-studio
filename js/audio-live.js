@@ -26,9 +26,11 @@ let currentDraftTranslated = '';
 let currentDraftTurnStart = 0;
 let currentDraftLatencyMs = null;
 let translateCooldownUntil = 0;
+let lastCloudTranslateAt = 0;
 let lastRateLimitToastAt = 0;
 let pendingFinalQueue = [];
 let finalQueueDrainPromise = null;
+const CLOUD_TRANSLATE_MIN_INTERVAL_MS = 2800;
 
 function notifyLiveConfigUpdated() {
   if (liveSession && state.isCapturing) {
@@ -284,6 +286,7 @@ function resetStreamingDraftState() {
   currentDraftTurnStart = 0;
   currentDraftLatencyMs = null;
   translateCooldownUntil = 0;
+  lastCloudTranslateAt = 0;
   lastRateLimitToastAt = 0;
   pendingFinalQueue = [];
   finalQueueDrainPromise = null;
@@ -426,28 +429,15 @@ function handleProcessedAudioFrame(frame) {
 
   updateMeterUI(frame.vocalPct || 0);
 
+  // Continuously stream 100ms PCM frames (including silence) so server neural VAD
+  // cleanly detects ACTIVITY_END without client-side starvation or forced 12s cuts.
+  if (liveSession && frame.pcmBuffer) {
+    liveSession.sendPcm16Chunk(frame.pcmBuffer);
+  }
+
   if (frame.hasAudio || frame.isSpeech) {
     consecutiveSilenceMs = 0;
     silenceBucketMs = 0;
-
-    if (liveSession) {
-      if (frame.speechStarted) {
-        liveSession.activeTurnStartedAt = Date.now();
-        if (Array.isArray(frame.preRollBuffers)) {
-          for (const buf of frame.preRollBuffers) {
-            liveSession.sendPcm16Chunk(buf);
-          }
-        }
-      }
-      if (!liveSession.activeTurnStartedAt) {
-        liveSession.activeTurnStartedAt = Date.now();
-      }
-      liveSession.sendPcm16Chunk(frame.pcmBuffer);
-
-      if (frame.speechEnded) {
-        liveSession.sendAudioStreamEnd();
-      }
-    }
 
     if (currentDraftLatencyMs != null) {
       setStatusPill('live', `串流翻譯中 · ${(currentDraftLatencyMs / 1000).toFixed(1)}s`);
@@ -489,22 +479,9 @@ function handleLiveInterimTranscript(text, turnStartAt) {
   if (typeof updateLiveDraftUI === 'function') {
     updateLiveDraftUI({
       original: currentDraftOriginal,
-      translated: currentDraftTranslated || '正在同步口譯...',
+      translated: currentDraftTranslated || '正在聆聽辨識...',
       isStreaming: true
     });
-  }
-
-  const now = Date.now();
-  const shouldSpeculate =
-    now >= translateCooldownUntil &&
-    text.length >= 28 &&
-    text !== lastSpeculativeText &&
-    now - lastSpeculativeSentAt >= 3500;
-
-  if (shouldSpeculate) {
-    lastSpeculativeSentAt = now;
-    lastSpeculativeText = text;
-    runSpeculativeTranslation(text);
   }
 }
 
@@ -599,6 +576,20 @@ async function handleLiveFinalTranscript(text, turnStartAt) {
   return finalQueueDrainPromise;
 }
 
+function sleepWhileCapturing(ms) {
+  return new Promise((resolve) => {
+    const endAt = Date.now() + Math.max(0, ms);
+    const tick = () => {
+      if (!state.isCapturing || state.breakerTripped || Date.now() >= endAt) {
+        resolve();
+        return;
+      }
+      setTimeout(tick, Math.min(200, endAt - Date.now()));
+    };
+    tick();
+  });
+}
+
 async function drainFinalTranslationQueue() {
   while (pendingFinalQueue.length > 0) {
     if (!state.isCapturing || state.breakerTripped) {
@@ -606,7 +597,39 @@ async function drainFinalTranslationQueue() {
       return;
     }
 
+    const useLocalOllama = Boolean(state.prefs && state.prefs.ollamaEnabled);
+
+    // Backpressure pacing: wait out cooldown or cloud minimum interval, then coalesce
+    // rapid consecutive sentences into 1 request so free-tier RPM never trips 429.
+    if (!useLocalOllama) {
+      const now = Date.now();
+      const waitUntil = Math.max(translateCooldownUntil, lastCloudTranslateAt + CLOUD_TRANSLATE_MIN_INTERVAL_MS);
+      if (waitUntil > now) {
+        const previewText = pendingFinalQueue.map(x => x.text).join(' ');
+        if (typeof updateLiveDraftUI === 'function') {
+          updateLiveDraftUI({
+            original: previewText,
+            translated: translateCooldownUntil > now ? '頻率冷卻中，稍後自動合併補翻...' : '排隊合併翻譯中...',
+            isStreaming: true
+          });
+        }
+        await sleepWhileCapturing(waitUntil - now);
+        if (!state.isCapturing || state.breakerTripped) {
+          pendingFinalQueue = [];
+          return;
+        }
+      }
+    }
+
+    // Coalesce queued short utterances arriving during the pacing/translation window
     const item = pendingFinalQueue.shift();
+    while (pendingFinalQueue.length > 0 && (item.text.length + pendingFinalQueue[0].text.length) <= 180) {
+      const next = pendingFinalQueue.shift();
+      item.text = `${item.text} ${next.text}`.trim();
+      item.startedAt = Math.min(item.startedAt, next.startedAt);
+      item.cachedTranslation = '';
+      item.fallbackDraft = '';
+    }
     const { text, startedAt, fallbackDraft, cachedTranslation } = item;
 
     const cap = getEffectiveRequestCap();
@@ -621,12 +644,6 @@ async function drainFinalTranslationQueue() {
       setStatusPill('live', `串流翻譯中 · ${(currentDraftLatencyMs / 1000).toFixed(1)}s`);
       if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
       await addSubtitleLine(text, cachedTranslation);
-      continue;
-    }
-
-    if (Date.now() < translateCooldownUntil) {
-      if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
-      await addSubtitleLine(text, fallbackDraft || '（API 頻率冷卻中 · 原文保留）');
       continue;
     }
 
@@ -647,6 +664,10 @@ async function drainFinalTranslationQueue() {
         state.currentSession.requestCount = (state.currentSession.requestCount || 0) + 1;
         await persistSessionMeta();
         updateStatsUI();
+      }
+
+      if (!useLocalOllama) {
+        lastCloudTranslateAt = Date.now();
       }
 
       let firstDeltaAt = 0;
@@ -672,10 +693,23 @@ async function drainFinalTranslationQueue() {
       });
 
       if (res && res.rateLimited) {
-        translateCooldownUntil = Math.max(translateCooldownUntil, Date.now() + (res.backoffMs || 8000));
+        const backoffMs = res.backoffMs || 8000;
+        translateCooldownUntil = Math.max(translateCooldownUntil, Date.now() + backoffMs);
         notifyRateLimitOnce();
-        if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
-        await addSubtitleLine(text, fallbackDraft || '（API 頻率限制 · 原文保留）');
+        // Never drop a sentence permanently: show placeholder immediately and re-queue for backfill
+        let lineId = item.retryLineId || null;
+        if (!lineId) {
+          if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
+          const savedLine = await addSubtitleLine(text, '（頻率冷卻 · 排隊補翻中...）');
+          lineId = savedLine ? savedLine.id : null;
+        }
+        if ((item.retryCount || 0) < 3) {
+          pendingFinalQueue.unshift({
+            ...item,
+            retryLineId: lineId,
+            retryCount: (item.retryCount || 0) + 1
+          });
+        }
         continue;
       }
 
@@ -685,13 +719,21 @@ async function drainFinalTranslationQueue() {
       setStatusPill('live', `串流翻譯中 · ${(currentDraftLatencyMs / 1000).toFixed(1)}s`);
 
       if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
-      await addSubtitleLine(text, finalTranslated);
+      if (item.retryLineId && typeof updateSubtitleLineTranslation === 'function') {
+        await updateSubtitleLineTranslation(item.retryLineId, finalTranslated);
+      } else {
+        await addSubtitleLine(text, finalTranslated);
+      }
     } catch (err) {
       if (err && err.name === 'AbortError') return;
       console.error('翻譯失敗:', err);
       showToast('翻譯異常：' + (err.message || '請稍後再試'), 'amber');
       if (typeof clearLiveDraftUI === 'function') clearLiveDraftUI();
-      await addSubtitleLine(text, streamTranslated || fallbackDraft || '（翻譯暫時異常 · 原文保留）');
+      if (item.retryLineId && typeof updateSubtitleLineTranslation === 'function') {
+        await updateSubtitleLineTranslation(item.retryLineId, streamTranslated || fallbackDraft || '（翻譯暫時異常 · 原文保留）');
+      } else {
+        await addSubtitleLine(text, streamTranslated || fallbackDraft || '（翻譯暫時異常 · 原文保留）');
+      }
     } finally {
       if (finalTranslateAbortController && finalTranslateAbortController.signal === signal) {
         finalTranslateAbortController = null;

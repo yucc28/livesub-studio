@@ -27,7 +27,10 @@ const state = {
     model: 'gemini-3.5-flash-lite',
     vadThreshold: 18,
     silenceLimitMin: 10,
-    requestLimit: 0
+    requestLimit: 0,
+    ollamaEnabled: false,
+    ollamaUrl: 'http://127.0.0.1:11434',
+    ollamaModel: 'translategemma:4b'
   }
 };
 
@@ -151,7 +154,10 @@ function loadPrefsAndKey() {
     model: resolvedModel,
     vadThreshold: Number(loaded.vadThreshold) || 18,
     silenceLimitMin: Number(loaded.silenceLimitMin) || 10,
-    requestLimit: Number.isFinite(rawReqLimit) && rawReqLimit >= 0 ? rawReqLimit : 0
+    requestLimit: Number.isFinite(rawReqLimit) && rawReqLimit >= 0 ? rawReqLimit : 0,
+    ollamaEnabled: Boolean(loaded.ollamaEnabled),
+    ollamaUrl: String(loaded.ollamaUrl || 'http://127.0.0.1:11434').trim(),
+    ollamaModel: String(loaded.ollamaModel || 'translategemma:4b').trim()
   };
   if (typeof loaded.speakerOpt === 'boolean') state.speakerOpt = loaded.speakerOpt;
   if (loaded.lang && ['AUTO', 'KO', 'JA', 'EN'].includes(loaded.lang)) state.lang = loaded.lang;
@@ -160,6 +166,12 @@ function loadPrefsAndKey() {
   document.getElementById('vad-range').value = state.prefs.vadThreshold;
   document.getElementById('silence-limit-input').value = state.prefs.silenceLimitMin;
   document.getElementById('req-limit-input').value = state.prefs.requestLimit;
+  const olToggle = document.getElementById('ollama-enabled-toggle');
+  const olUrl = document.getElementById('ollama-url-input');
+  const olModel = document.getElementById('ollama-model-input');
+  if (olToggle) olToggle.checked = state.prefs.ollamaEnabled;
+  if (olUrl) olUrl.value = state.prefs.ollamaUrl;
+  if (olModel) olModel.value = state.prefs.ollamaModel;
 }
 
 function savePrefs() {
@@ -167,6 +179,12 @@ function savePrefs() {
   state.prefs.silenceLimitMin = Math.max(1, parseInt(document.getElementById('silence-limit-input').value, 10) || 10);
   const reqVal = parseInt(document.getElementById('req-limit-input').value, 10);
   state.prefs.requestLimit = Number.isFinite(reqVal) && reqVal > 0 ? reqVal : 0;
+  const olToggle = document.getElementById('ollama-enabled-toggle');
+  const olUrl = document.getElementById('ollama-url-input');
+  const olModel = document.getElementById('ollama-model-input');
+  if (olToggle) state.prefs.ollamaEnabled = Boolean(olToggle.checked);
+  if (olUrl) state.prefs.ollamaUrl = String(olUrl.value || 'http://127.0.0.1:11434').trim();
+  if (olModel) state.prefs.ollamaModel = String(olModel.value || 'translategemma:4b').trim();
   saveStoredPrefs({
     ...state.prefs,
     speakerOpt: state.speakerOpt,
@@ -476,6 +494,7 @@ function updateLiveDraftUI({ original, translated }) {
 
   if (nearBottom) scrollStageToBottom();
   syncTheaterDraftUI(original, translated);
+  broadcastOverlaySubtitle({ kind: 'draft', original, translated });
 }
 
 function clearLiveDraftUI() {
@@ -484,6 +503,39 @@ function clearLiveDraftUI() {
   if (state.lines.length === 0) {
     renderLiveStage();
   }
+}
+
+function broadcastOverlaySubtitle(payload) {
+  try {
+    const terms = (state.glossary || [])
+      .filter(g => g && g.enabled !== false && (g.tgt || g.target))
+      .map(g => String(g.tgt || g.target));
+    window.postMessage(
+      {
+        source: 'livesub-studio',
+        type: 'LIVESUB_OVERLAY_EVENT',
+        kind: payload.kind || 'final',
+        original: String(payload.original || ''),
+        translated: String(payload.translated || ''),
+        glossaryTerms: terms,
+        ts: Date.now()
+      },
+      '*'
+    );
+  } catch (e) {}
+}
+
+async function updateSubtitleLineTranslation(lineId, newTranslated) {
+  const found = state.lines.find(l => l.id === lineId);
+  if (!found) return;
+  found.translated = String(newTranslated || '').trim() || found.translated;
+  if (db) {
+    await dbPut('lines', found);
+  }
+  const tgtEl = document.getElementById('tgt-' + lineId);
+  if (tgtEl) tgtEl.innerHTML = highlightGlossary(found.translated);
+  syncTheaterUI();
+  broadcastOverlaySubtitle({ kind: 'final', original: found.original, translated: found.translated });
 }
 
 /* ==========================================================================
@@ -522,6 +574,8 @@ async function addSubtitleLine(original, translated, sourceSec = null) {
   renderLiveStage(nearBottom);
   updateStatsUI();
   syncTheaterUI();
+  broadcastOverlaySubtitle({ kind: 'final', original: line.original, translated: line.translated });
+  return line;
 }
 
 async function persistSessionMeta() {

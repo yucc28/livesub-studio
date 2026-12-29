@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "LiveSub Studio Transparent Overlay",
+  "version": "1.0.0",
+  "description": "將 LiveSub Studio 即時雙語字幕以透明滑鼠穿透層直接疊加在直播影片畫面上，支援瀏覽器全螢幕。",
+  "permissions": ["storage"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "LiveSub 透明字幕控制"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://yucc28.github.io/livesub-studio/*",
+        "http://localhost:*/*",
+        "http://127.0.0.1:*/*"
+      ],
+      "js": ["bridge.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://*.bilibili.com/*",
+        "https://*.youtube.com/*",
+        "https://*.twitch.tv/*",
+        "https://*.weverse.io/*",
+        "https://*.frommyarti.com/*"
+      ],
+      "js": ["content.js"],
+      "css": ["overlay.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}

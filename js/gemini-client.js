@@ -146,6 +146,10 @@ class GeminiLiveSession {
     this.isSpeechActive = false;
     this.activeTurnStartedAt = 0;
     this.lastInterimText = '';
+    this.lastCommittedFinalText = '';
+    this.lastCommittedAt = 0;
+    this.activityEndCommitTimer = null;
+    this.idleCommitTimer = null;
     this.connectionMode = 'cloud';
   }
 
@@ -351,6 +355,49 @@ class GeminiLiveSession {
     }, delayMs);
   }
 
+  clearCommitTimers() {
+    if (this.activityEndCommitTimer) {
+      clearTimeout(this.activityEndCommitTimer);
+      this.activityEndCommitTimer = null;
+    }
+    if (this.idleCommitTimer) {
+      clearTimeout(this.idleCommitTimer);
+      this.idleCommitTimer = null;
+    }
+  }
+
+  commitFinalOnce(rawText) {
+    const clean = String(rawText || '').trim();
+    if (!clean) return;
+    const now = Date.now();
+    this.clearCommitTimers();
+    if (clean === this.lastCommittedFinalText && now - this.lastCommittedAt < 2500) {
+      this.lastInterimText = '';
+      return;
+    }
+    const startedAt = this.activeTurnStartedAt || now;
+    this.lastCommittedFinalText = clean;
+    this.lastCommittedAt = now;
+    this.lastInterimText = '';
+    this.activeTurnStartedAt = 0;
+    this.onFinal(clean, startedAt);
+  }
+
+  scheduleIdleCommit(clean) {
+    if (this.idleCommitTimer) {
+      clearTimeout(this.idleCommitTimer);
+      this.idleCommitTimer = null;
+    }
+    const hasSentenceEnd = /[.!?。！？]$/.test(clean);
+    const delayMs = (hasSentenceEnd && clean.length >= 16) ? 1400 : 2400;
+    this.idleCommitTimer = setTimeout(() => {
+      this.idleCommitTimer = null;
+      if (!this.closedByUser && this.lastInterimText) {
+        this.commitFinalOnce(this.lastInterimText);
+      }
+    }, delayMs);
+  }
+
   handleServerMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
     if (msg.goAway) {
@@ -358,16 +405,30 @@ class GeminiLiveSession {
       return;
     }
 
-    const sc = msg.serverContent;
-    if (!sc) return;
+    const sc = msg.serverContent || {};
+    const va = msg.voiceActivity || {};
+
+    if (va.type === 'ACTIVITY_START' || sc.speechState === 'SPEECH') {
+      if (!this.activeTurnStartedAt) {
+        this.activeTurnStartedAt = Date.now();
+      }
+      if (this.activityEndCommitTimer) {
+        clearTimeout(this.activityEndCommitTimer);
+        this.activityEndCommitTimer = null;
+      }
+    }
 
     const interim = sc.interimInputTranscription || sc.interim_input_transcription;
     if (interim && typeof interim.text === 'string' && interim.text.trim()) {
       const clean = interim.text.trim();
       if (clean !== this.lastInterimText) {
         this.lastInterimText = clean;
-        this.onInterim(clean, this.activeTurnStartedAt || Date.now());
+        if (!this.activeTurnStartedAt) {
+          this.activeTurnStartedAt = Date.now();
+        }
+        this.onInterim(clean, this.activeTurnStartedAt);
       }
+      this.scheduleIdleCommit(clean);
     }
 
     const finalInput = sc.inputTranscription || sc.input_transcription;
@@ -376,14 +437,30 @@ class GeminiLiveSession {
       if (finalInput.finished === false) {
         if (cleanFinal !== this.lastInterimText) {
           this.lastInterimText = cleanFinal;
-          this.onInterim(cleanFinal, this.activeTurnStartedAt || Date.now());
+          if (!this.activeTurnStartedAt) {
+            this.activeTurnStartedAt = Date.now();
+          }
+          this.onInterim(cleanFinal, this.activeTurnStartedAt);
         }
+        this.scheduleIdleCommit(cleanFinal);
         return;
       }
-      const startedAt = this.activeTurnStartedAt || Date.now();
-      this.lastInterimText = '';
-      this.activeTurnStartedAt = 0;
-      this.onFinal(cleanFinal, startedAt);
+      this.commitFinalOnce(cleanFinal);
+      return;
+    }
+
+    // Fallback commit: gemini-transcribe-live-1 may emit ACTIVITY_END/NON_SPEECH without inputTranscription
+    const utteranceEnded =
+      va.type === 'ACTIVITY_END' ||
+      sc.speechState === 'NON_SPEECH' ||
+      sc.generationComplete === true;
+    if (utteranceEnded && this.lastInterimText && !this.activityEndCommitTimer) {
+      this.activityEndCommitTimer = setTimeout(() => {
+        this.activityEndCommitTimer = null;
+        if (!this.closedByUser && this.lastInterimText) {
+          this.commitFinalOnce(this.lastInterimText);
+        }
+      }, 150);
     }
   }
 
@@ -414,6 +491,7 @@ class GeminiLiveSession {
 
   close() {
     this.closedByUser = true;
+    this.clearCommitTimers();
     if (this.hardRotateTimer) {
       clearTimeout(this.hardRotateTimer);
       this.hardRotateTimer = null;
@@ -577,6 +655,55 @@ async function readSseTextStream(res, onDelta, isUpstreamGemini = false) {
   return accumulated.trim();
 }
 
+async function streamTranslateViaOllama({ ollamaUrl, ollamaModel, text, lang, glossary, prevLines, signal, onDelta }) {
+  const cleanUrl = String(ollamaUrl || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
+  const modelName = String(ollamaModel || 'translategemma:4b').trim() || 'translategemma:4b';
+  const prompt = buildDirectTranslatePrompt(text, lang, glossary, prevLines);
+  const res = await fetch(`${cleanUrl}/api/chat`, {
+    method: 'POST',
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: modelName,
+      keep_alive: '15m',
+      stream: true,
+      options: { temperature: 0.2, num_predict: 160 },
+      messages: [
+        { role: 'user', content: prompt }
+      ]
+    })
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`Ollama 錯誤 (${res.status})`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let accumulated = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const obj = JSON.parse(trimmed);
+        const delta = (obj.message && typeof obj.message.content === 'string')
+          ? obj.message.content
+          : (typeof obj.response === 'string' ? obj.response : '');
+        if (delta) {
+          accumulated += delta;
+          if (onDelta) onDelta(delta, accumulated);
+        }
+      } catch (e) {}
+    }
+  }
+  return { ok: true, translated: accumulated.trim(), engine: 'ollama' };
+}
+
 async function streamTranslateText({
   text,
   lang,
@@ -588,6 +715,24 @@ async function streamTranslateText({
 }) {
   const cleanText = String(text || '').trim();
   if (!cleanText) return { ok: true, translated: '' };
+
+  if (typeof state !== 'undefined' && state && state.prefs && state.prefs.ollamaEnabled) {
+    try {
+      return await streamTranslateViaOllama({
+        ollamaUrl: state.prefs.ollamaUrl,
+        ollamaModel: state.prefs.ollamaModel,
+        text: cleanText,
+        lang,
+        glossary,
+        prevLines,
+        signal,
+        onDelta
+      });
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      console.warn('Ollama 本機翻譯不可用，自動切回雲端翻譯:', err);
+    }
+  }
 
   const base = resolveBackendBaseUrl();
   const personalKey = typeof getStoredApiKey === 'function' ? getStoredApiKey() : '';

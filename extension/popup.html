@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <title>LiveSub 透明字幕控制</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 270px;
+      padding: 14px;
+      background: #0b0d11;
+      color: #f8fafc;
+      font-family: -apple-system, BlinkMacSystemFont, "Microsoft JhengHei UI", sans-serif;
+      font-size: 13px;
+    }
+    h1 { font-size: 14px; margin-bottom: 12px; color: #99f6e4; }
+    .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .col { margin-bottom: 10px; }
+    label { color: #cbd5e1; }
+    input[type="range"] { width: 100%; margin-top: 4px; accent-color: #14b8a6; }
+    button {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid #334155;
+      background: #14b8a6;
+      color: #042f2e;
+      font-weight: 700;
+      cursor: pointer;
+      margin-top: 4px;
+    }
+    .hint { font-size: 11px; color: #94a3b8; margin-top: 8px; line-height: 1.45; }
+  </style>
+</head>
+<body>
+  <h1>LiveSub 透明疊字控制</h1>
+  <div class="row">
+    <label for="opt-enabled">顯示透明字幕</label>
+    <input id="opt-enabled" type="checkbox" checked />
+  </div>
+  <div class="row">
+    <label for="opt-locked">鎖定滑鼠穿透</label>
+    <input id="opt-locked" type="checkbox" checked />
+  </div>
+  <div class="row">
+    <label for="opt-draft">顯示草稿即時字</label>
+    <input id="opt-draft" type="checkbox" checked />
+  </div>
+  <div class="col">
+    <div class="row" style="margin-bottom:0;">
+      <label for="opt-size">字幕字級</label>
+      <span id="val-size">22px</span>
+    </div>
+    <input id="opt-size" type="range" min="16" max="36" value="22" />
+  </div>
+  <div class="col">
+    <div class="row" style="margin-bottom:0;">
+      <label for="opt-alpha">背景不透明度</label>
+      <span id="val-alpha">0%</span>
+    </div>
+    <input id="opt-alpha" type="range" min="0" max="75" value="0" />
+  </div>
+  <button id="open-studio-btn" type="button">開啟 LiveSub Studio 翻譯台</button>
+  <div class="hint">解除「鎖定滑鼠穿透」後，可直接在影片上拖曳字幕位置；支援瀏覽器全螢幕。</div>
+  <script src="popup.js"></script>
+</body>
+</html>
