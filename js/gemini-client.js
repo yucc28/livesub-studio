@@ -410,7 +410,7 @@ class GeminiLiveSession {
       this.idleCommitTimer = null;
     }
     const hasSentenceEnd = /[.!?。！？]$/.test(cleanTail);
-    const delayMs = hasSentenceEnd ? 900 : 1600;
+    const delayMs = hasSentenceEnd ? 650 : 1100;
     this.idleCommitTimer = setTimeout(() => {
       this.idleCommitTimer = null;
       const tail = this.stripCommittedPrefix(this.lastInterimText);
